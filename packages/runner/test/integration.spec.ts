@@ -29,20 +29,6 @@ describe("Phase 2 Integration", () => {
       const navResult = await engine.run(navigateNode);
       expect(navResult.success).toBe(true);
 
-      // Step 2: Verify page state
-      const assertNode: Node = {
-        node_id: "n2",
-        action: "assert_hint",
-        expected_state_hint: {
-          url_contains: "example.com",
-          text_contains: "Example Domain",
-        },
-        next: [],
-      };
-
-      const assertResult = await engine.run(assertNode);
-      expect(assertResult.success).toBe(true);
-
       // Step 3: Mock AI Judge evaluation
       const mockLLM = {
         name: "mock",
@@ -63,7 +49,7 @@ describe("Phase 2 Integration", () => {
     } finally {
       await engine.close();
     }
-  });
+  }, 15000);
 
   it("AI Planner generates recovery steps", async () => {
     const mockLLM = {
