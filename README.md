@@ -98,6 +98,27 @@ Test cases are stored as a Step Graph:
 - [x] Import/export case bundles
 - [x] Secrets excluded from exports
 
+## Phase 2 Features (Completed)
+
+- [x] Native Playwright Engine with full browser automation
+- [x] Minimax LLM Provider integration
+- [x] AI Planner for step recovery
+- [x] AI Judge for goal-based verdicts
+- [x] Tauri SQLite backend
+- [x] 41 passing tests (Node.js + Rust)
+
+## Configuration
+
+### Minimax API Key
+
+Create a `.env` file in the runner package:
+
+```
+MINIMAX_API_KEY=sk-your-api-key-here
+MINIMAX_BASE_URL=https://api.minimaxi.chat/v1
+MINIMAX_MODEL=abab6.5s-chat
+```
+
 ## License
 
 MIT

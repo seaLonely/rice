@@ -1,0 +1,23 @@
+# Rust
+target/
+**/target/
+
+# Node.js
+node_modules/
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Build outputs
+dist/
+
+# Logs
+*.log
+
+# Database
+*.db
+*.sqlite
