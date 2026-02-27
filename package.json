@@ -4,15 +4,18 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "pnpm --filter @app/desktop dev",
-    "build": "pnpm -r build",
-    "test": "pnpm -r test",
-    "tauri": "pnpm --filter @app/desktop tauri"
+    "dev": "npm run dev -w @app/desktop",
+    "build": "npm run build -ws",
+    "test": "npm test -ws",
+    "tauri": "npm run tauri -w @app/desktop"
   },
   "engines": {
-    "node": ">=20",
-    "pnpm": ">=9"
+    "node": ">=20"
   },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "devDependencies": {
     "vitest": "^1.3.1",
     "@testing-library/react": "^14.2.0",

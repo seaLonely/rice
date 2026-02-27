@@ -21,3 +21,7 @@ dist/
 # Database
 *.db
 *.sqlite
+
+# Environment variables (contains secrets)
+.env
+**/.env

@@ -1,6 +1,6 @@
-# AI Playwright Recorder
+# Rice
 
-A desktop automation tool that records manual browser flows and replays them with AI goal-driven recovery.
+A macOS desktop automation tool that records manual browser flows and replays them with AI goal-driven recovery.
 
 ## Tech Stack
 
@@ -23,24 +23,42 @@ A desktop automation tool that records manual browser flows and replays them wit
 
 ### Prerequisites
 
-- Node.js 20+
-- pnpm 9+
-- Rust stable (for Tauri build)
+- Node.js 20+ (使用 fnm: `fnm use 20`)
+- pnpm 9+ (用于安装依赖)
+- npm 9+ (用于运行脚本，可选)
 
-### Installation
+### 快速启动
 
 ```bash
-# Install dependencies
+# 1. 设置 Node.js 版本
+fnm use 20
+
+# 2. 安装依赖 (使用 pnpm)
 pnpm install
 
-# Run dev server (frontend only)
-pnpm dev
+# 3. 启动前端开发服务器 (使用 npm)
+npm run dev
+# 访问 http://localhost:1420
+```
 
-# Run tests
-pnpm test
+### 运行测试
 
-# Run MVP verification
-bash scripts/verify-mvp.sh
+```bash
+# 运行所有测试
+npm test
+```
+
+### 构建 Tauri 桌面应用
+
+```bash
+# 需要安装 Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+npm run tauri
+```
+
+### 使用启动脚本
+
+```bash
+bash scripts/start-npm.sh
 ```
 
 ## Project Structure
