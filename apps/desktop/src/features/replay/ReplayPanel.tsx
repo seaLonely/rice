@@ -1,7 +1,13 @@
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { addLog as globalAddLog } from "../console/ConsolePanel";
+
+export interface ReplayCaseInput {
+  caseId: string;
+  goal: string;
+  tags?: string[];
+}
 
 export interface ReplayLog {
   timestamp: string;
@@ -10,27 +16,47 @@ export interface ReplayLog {
 }
 
 export interface ReplayPanelProps {
-  caseId?: string;
-  goal?: string;
-  steps?: any[];
+  cases: ReplayCaseInput[];
 }
 
-export interface AIVerdict {
-  verdict: "pass" | "fail";
+interface ReplayResultItem {
+  caseId: string;
+  status: "pass" | "fail" | "skipped";
   reason: string;
-  confidence: number;
 }
 
-export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
+interface ReplayStep {
+  node_id: string;
+  action: string;
+  selector?: string;
+  input?: string;
+  next: string[];
+}
+
+export function ReplayPanel({ cases }: ReplayPanelProps) {
   const [isRunning, setIsRunning] = useState(false);
   const [logs, setLogs] = useState<ReplayLog[]>([]);
-  const [verdict, setVerdict] = useState<AIVerdict | null>(null);
+  const [results, setResults] = useState<ReplayResultItem[]>([]);
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
+
+  const completionResolverRef = useRef<((payload: { errors: number }) => void) | null>(null);
+  const currentCaseHasErrorRef = useRef(false);
+  const currentCaseVerdictRef = useRef<"pass" | "fail" | null>(null);
+  const stopRequestedRef = useRef(false);
 
   const addLog = (message: string, type: ReplayLog["type"] = "info") => {
     const newLog = { timestamp: new Date().toLocaleTimeString(), message, type };
     setLogs((prev) => [...prev, newLog]);
     globalAddLog(type, message, "回放");
   };
+
+  const summary = useMemo(() => {
+    const total = results.length;
+    const passed = results.filter((item) => item.status === "pass").length;
+    const failed = results.filter((item) => item.status === "fail").length;
+    const skipped = results.filter((item) => item.status === "skipped").length;
+    return { total, passed, failed, skipped };
+  }, [results]);
 
   useEffect(() => {
     let unlistenStep: UnlistenFn;
@@ -50,6 +76,7 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
         } else if (msgType === "step_success") {
           addLog(`步骤 ${stepIndex}: ${action} 成功`, "success");
         } else if (msgType === "step_error") {
+          currentCaseHasErrorRef.current = true;
           addLog(`步骤 ${stepIndex}: ${action} 失败 - ${data.error}`, "error");
         }
       });
@@ -57,22 +84,29 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
       unlistenLog = await listen<{ level?: string; message?: string }>("replay-log", (event) => {
         const { level, message } = event.payload;
         if (message) {
-          const logType = level === "error" ? "error" : level === "warn" ? "info" : level === "info" ? "info" : "success";
-          addLog(message, logType);
+          const type = level === "error" ? "error" : "info";
+          addLog(message, type);
         }
       });
 
-      unlistenVerdict = await listen<AIVerdict>("replay-verdict", (event) => {
-        const v = event.payload;
-        setVerdict(v);
-        addLog(`AI 判断: ${v.verdict.toUpperCase()} (置信度: ${(v.confidence * 100).toFixed(0)}%)`, "ai");
-        addLog(`原因: ${v.reason}`, "ai");
-      });
+      unlistenVerdict = await listen<{ verdict: "pass" | "fail"; reason: string; confidence: number }>(
+        "replay-verdict",
+        (event) => {
+          const verdict = event.payload;
+          currentCaseVerdictRef.current = verdict.verdict;
+          addLog(
+            `AI 判断: ${verdict.verdict.toUpperCase()} (置信度 ${(verdict.confidence * 100).toFixed(0)}%) - ${verdict.reason}`,
+            "ai"
+          );
+        }
+      );
 
-      unlistenComplete = await listen<{ stepsCompleted: number; errors: number }>("replay-complete", (event) => {
-        const { stepsCompleted, errors } = event.payload;
-        addLog(`回放完成: ${stepsCompleted} 步骤执行, ${errors} 错误`, errors > 0 ? "error" : "success");
-        setIsRunning(false);
+      unlistenComplete = await listen<{ errors: number }>("replay-complete", (event) => {
+        const resolver = completionResolverRef.current;
+        if (resolver) {
+          resolver({ errors: event.payload.errors || 0 });
+          completionResolverRef.current = null;
+        }
       });
     };
 
@@ -86,44 +120,144 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
     };
   }, []);
 
-  const handleStartReplay = async () => {
-    if (!caseId) {
-      addLog("错误: 没有指定用例", "error");
+  const waitForCurrentReplayComplete = () =>
+    new Promise<{ errors: number }>((resolve) => {
+      completionResolverRef.current = resolve;
+      setTimeout(() => {
+        if (completionResolverRef.current) {
+          completionResolverRef.current({ errors: 1 });
+          completionResolverRef.current = null;
+        }
+      }, 120000);
+    });
+
+  const runBatchReplay = async () => {
+    if (cases.length === 0) {
+      addLog("请先在用例页面中选择至少一个用例", "error");
       return;
     }
 
+    stopRequestedRef.current = false;
     setIsRunning(true);
     setLogs([]);
-    setVerdict(null);
-    addLog(`正在启动回放用例: ${caseId}`, "info");
-    addLog(`目标: ${goal || "未指定目标"}`, "info");
+    setResults([]);
 
-    try {
-      const stepsJson = steps ? JSON.stringify(steps) : JSON.stringify([]);
+    const nextResults: ReplayResultItem[] = [];
 
-      const result = await invoke<{ success: boolean; message: string }>("start_replay", {
-        caseId: caseId,
-        stepsJson: stepsJson,
-        goal: goal,
-      });
-
-      if (result.success) {
-        addLog("回放已启动", "success");
-      } else {
-        addLog("回放启动失败: " + result.message, "error");
-        setIsRunning(false);
+    for (let index = 0; index < cases.length; index++) {
+      if (stopRequestedRef.current) {
+        break;
       }
-    } catch (error) {
-      addLog(`启动失败: ${error}`, "error");
-      setIsRunning(false);
+
+      const testCase = cases[index];
+      setCurrentIndex(index + 1);
+      addLog(`开始回放 [${index + 1}/${cases.length}] ${testCase.caseId}`, "info");
+
+      let replaySteps: ReplayStep[] = [];
+      try {
+        replaySteps = await invoke<ReplayStep[]>("get_case_replay_steps", { caseId: testCase.caseId });
+      } catch (error) {
+        nextResults.push({
+          caseId: testCase.caseId,
+          status: "fail",
+          reason: `读取用例步骤失败: ${error}`,
+        });
+        addLog(`读取 ${testCase.caseId} 的步骤失败: ${error}`, "error");
+        continue;
+      }
+
+      if (replaySteps.length === 0) {
+        nextResults.push({
+          caseId: testCase.caseId,
+          status: "fail",
+          reason: "未找到可回放步骤",
+        });
+        addLog(`${testCase.caseId} 未找到可回放步骤`, "error");
+        continue;
+      }
+
+      currentCaseHasErrorRef.current = false;
+      currentCaseVerdictRef.current = null;
+
+      const completePromise = waitForCurrentReplayComplete();
+
+      try {
+        const result = await invoke<{ success: boolean; message: string }>("start_replay", {
+          caseId: testCase.caseId,
+          stepsJson: JSON.stringify(replaySteps),
+          goal: testCase.goal,
+        });
+
+        if (!result.success) {
+          nextResults.push({
+            caseId: testCase.caseId,
+            status: "fail",
+            reason: result.message || "回放启动失败",
+          });
+          addLog(`${testCase.caseId} 启动失败: ${result.message}`, "error");
+          completionResolverRef.current = null;
+          continue;
+        }
+      } catch (error) {
+        nextResults.push({
+          caseId: testCase.caseId,
+          status: "fail",
+          reason: `回放启动异常: ${error}`,
+        });
+        addLog(`${testCase.caseId} 回放启动异常: ${error}`, "error");
+        completionResolverRef.current = null;
+        continue;
+      }
+
+      const completion = await completePromise;
+      const hasError =
+        completion.errors > 0 ||
+        currentCaseHasErrorRef.current ||
+        currentCaseVerdictRef.current === "fail";
+
+      if (hasError) {
+        nextResults.push({
+          caseId: testCase.caseId,
+          status: "fail",
+          reason: completion.errors > 0 ? `执行错误 ${completion.errors} 条` : "AI 判断未达成目标",
+        });
+      } else {
+        nextResults.push({
+          caseId: testCase.caseId,
+          status: "pass",
+          reason: "执行成功",
+        });
+      }
+
+      setResults([...nextResults]);
     }
+
+    if (stopRequestedRef.current) {
+      const executedIds = new Set(nextResults.map((item) => item.caseId));
+      for (const testCase of cases) {
+        if (!executedIds.has(testCase.caseId)) {
+          nextResults.push({
+            caseId: testCase.caseId,
+            status: "skipped",
+            reason: "用户中止批量回放",
+          });
+        }
+      }
+    }
+
+    setResults(nextResults);
+    setIsRunning(false);
+    addLog(
+      `批量回放完成: 共 ${nextResults.length} 条，成功 ${nextResults.filter((r) => r.status === "pass").length}，失败 ${nextResults.filter((r) => r.status === "fail").length}`,
+      "success"
+    );
   };
 
   const handleStop = async () => {
+    stopRequestedRef.current = true;
     try {
       await invoke("stop_runner");
-      setIsRunning(false);
-      addLog("用户停止回放", "info");
+      addLog("收到停止指令，当前用例结束后将终止批量回放", "info");
     } catch (error) {
       addLog(`停止失败: ${error}`, "error");
     }
@@ -133,86 +267,75 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
     <div className="replay-panel">
       <div className="replay-info">
         <div className="info-item">
-          <span className="info-label">用例 ID</span>
-          <span className="chip">{caseId || "未选择"}</span>
+          <span className="info-label">待回放用例</span>
+          <span className="chip">{cases.length} 条</span>
         </div>
-        <div className="info-item">
-          <span className="info-label">测试目标</span>
-          <span className="info-value">{goal || "未指定"}</span>
-        </div>
+        {isRunning && (
+          <div className="info-item">
+            <span className="info-label">执行进度</span>
+            <span className="chip primary">{currentIndex}/{cases.length}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="selected-cases">
+        {cases.length === 0 ? (
+          <div className="empty-state small">
+            <p>暂无待回放用例，请先在用例页勾选用例。</p>
+          </div>
+        ) : (
+          <ul className="selected-list">
+            {cases.map((item) => (
+              <li key={item.caseId} className="selected-item">
+                <span className="chip">{item.caseId}</span>
+                <span>{item.goal}</span>
+                {item.tags && item.tags.length > 0 && (
+                  <div className="tag-row">
+                    {item.tags.map((tag) => (
+                      <span key={`${item.caseId}-${tag}`} className="chip">#{tag}</span>
+                    ))}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
 
       <div className="replay-actions">
-        <button
-          className={`glass-button ${isRunning ? "danger" : "primary"}`}
-          onClick={isRunning ? handleStop : handleStartReplay}
-        >
-          {isRunning ? (
-            <>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                <rect x="6" y="6" width="12" height="12" rx="2"/>
-              </svg>
-              停止回放
-            </>
-          ) : (
-            <>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                <polygon points="5,3 19,12 5,21"/>
-              </svg>
-              开始回放
-            </>
-          )}
+        <button className={`glass-button ${isRunning ? "danger" : "primary"}`} onClick={isRunning ? handleStop : runBatchReplay}>
+          {isRunning ? "停止批量回放" : "开始批量回放"}
         </button>
       </div>
 
-      {/* AI Verdict Display */}
-      {verdict && (
-        <div className={`verdict-banner ${verdict.verdict}`}>
-          <div className="verdict-icon">
-            {verdict.verdict === "pass" ? (
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
-                <polyline points="22 4 12 14.01 9 11.01"/>
-              </svg>
-            ) : (
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10"/>
-                <line x1="15" y1="9" x2="9" y2="15"/>
-                <line x1="9" y1="9" x2="15" y2="15"/>
-              </svg>
-            )}
+      {results.length > 0 && (
+        <div className="summary-panel">
+          <h4>批次汇总</h4>
+          <div className="summary-grid">
+            <span className="chip">总数 {summary.total}</span>
+            <span className="chip">通过 {summary.passed}</span>
+            <span className="chip">失败 {summary.failed}</span>
+            <span className="chip">跳过 {summary.skipped}</span>
           </div>
-          <div className="verdict-content">
-            <div className="verdict-title">
-              {verdict.verdict === "pass" ? "✨ 目标达成" : "❌ 目标未达成"}
-              <span className="verdict-confidence">{(verdict.confidence * 100).toFixed(0)}%</span>
-            </div>
-            <div className="verdict-reason">{verdict.reason}</div>
-          </div>
+          <ul className="result-list">
+            {results.map((item) => (
+              <li key={`${item.caseId}-${item.status}`} className={`result-item ${item.status}`}>
+                <span>{item.caseId}</span>
+                <span>{item.status.toUpperCase()}</span>
+                <span>{item.reason}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
-      {/* Console Logs */}
       <div className="console-section">
-        <div className="console-header">
-          <h4>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <polyline points="4,17 10,11 4,5"/>
-              <line x1="12" y1="19" x2="20" y2="19"/>
-            </svg>
-            执行日志
-          </h4>
-        </div>
-
+        <div className="console-header"><h4>执行日志</h4></div>
         <div className="console-logs">
           {logs.length === 0 ? (
             <div className="console-empty">
-              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-                <polyline points="4,17 10,11 4,5"/>
-                <line x1="12" y1="19" x2="20" y2="19"/>
-              </svg>
               <p>暂无日志</p>
-              <span>点击"开始回放"查看执行详情</span>
+              <span>点击“开始批量回放”查看执行详情</span>
             </div>
           ) : (
             <ul className="logs-list">
@@ -235,18 +358,18 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
 
         .replay-info {
           display: flex;
-          flex-direction: column;
           gap: 12px;
-          margin-bottom: 20px;
-          padding: 16px;
+          flex-wrap: wrap;
+          margin-bottom: 12px;
+          padding: 12px;
           background: var(--bg-tertiary);
-          border-radius: var(--radius-lg);
+          border-radius: var(--radius-md);
         }
 
         .info-item {
           display: flex;
+          gap: 8px;
           align-items: center;
-          justify-content: space-between;
         }
 
         .info-label {
@@ -254,16 +377,37 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
           font-size: 13px;
         }
 
-        .info-value {
-          color: var(--text-primary);
-          font-size: 14px;
-          font-weight: 500;
+        .selected-cases {
+          margin-bottom: 12px;
+        }
+
+        .selected-list {
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+
+        .selected-item {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          align-items: center;
+          padding: 10px;
+          background: var(--bg-tertiary);
+          border-radius: var(--radius-md);
+        }
+
+        .tag-row {
+          display: flex;
+          gap: 6px;
+          flex-wrap: wrap;
         }
 
         .replay-actions {
           display: flex;
           gap: 12px;
-          margin-bottom: 20px;
+          margin-bottom: 12px;
         }
 
         .glass-button.danger {
@@ -272,115 +416,70 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
           color: white;
         }
 
-        .glass-button.danger:hover {
-          background: #D32F2F;
-        }
-
-        /* Verdict Banner */
-        .verdict-banner {
-          display: flex;
-          align-items: flex-start;
-          gap: 16px;
-          padding: 16px;
-          margin-bottom: 20px;
-          border-radius: var(--radius-lg);
-        }
-
-        .verdict-banner.pass {
-          background: var(--success-light);
-          border: 1px solid var(--success);
-        }
-
-        .verdict-banner.fail {
-          background: var(--error-light);
-          border: 1px solid var(--error);
-        }
-
-        .verdict-icon {
-          flex-shrink: 0;
-          width: 40px;
-          height: 40px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          border-radius: 50%;
-        }
-
-        .verdict-banner.pass .verdict-icon {
-          background: rgba(76, 175, 80, 0.2);
-          color: var(--success);
-        }
-
-        .verdict-banner.fail .verdict-icon {
-          background: rgba(244, 67, 54, 0.2);
-          color: var(--error);
-        }
-
-        .verdict-content {
-          flex: 1;
-        }
-
-        .verdict-title {
-          font-size: 16px;
-          font-weight: 600;
-          color: var(--text-primary);
-          margin-bottom: 4px;
-          display: flex;
-          align-items: center;
-          gap: 12px;
-        }
-
-        .verdict-confidence {
-          font-size: 12px;
-          font-weight: 500;
-          color: var(--text-secondary);
-          padding: 2px 8px;
+        .summary-panel {
+          margin-bottom: 12px;
+          padding: 12px;
+          border-radius: var(--radius-md);
           background: var(--bg-tertiary);
-          border-radius: 12px;
         }
 
-        .verdict-reason {
+        .summary-grid {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+          margin: 8px 0;
+        }
+
+        .result-list {
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+
+        .result-item {
+          display: grid;
+          grid-template-columns: 1fr auto 2fr;
+          gap: 8px;
+          align-items: center;
+          padding: 8px;
+          border-radius: var(--radius-sm);
           font-size: 13px;
-          color: var(--text-secondary);
-          line-height: 1.5;
         }
 
-        /* Console Section */
+        .result-item.pass {
+          background: var(--success-light);
+        }
+
+        .result-item.fail {
+          background: var(--error-light);
+        }
+
+        .result-item.skipped {
+          background: var(--warning-light);
+        }
+
         .console-section {
-          background: var(--bg-tertiary);
           border-radius: var(--radius-lg);
           overflow: hidden;
+          border: 1px solid #f0f0f0;
         }
 
         .console-header {
-          display: flex;
-          align-items: center;
-          gap: 8px;
           padding: 12px 16px;
-          background: var(--bg-secondary);
-          border-bottom: 1px solid #E0E0E0;
+          background: var(--bg-tertiary);
+          border-bottom: 1px solid #f0f0f0;
         }
 
         .console-header h4 {
-          display: flex;
-          align-items: center;
-          gap: 8px;
           font-size: 14px;
-          font-weight: 500;
           color: var(--text-primary);
         }
 
-        .console-header svg {
-          color: var(--accent-primary);
-        }
-
         .console-logs {
-          min-height: 150px;
-          max-height: 300px;
+          max-height: 320px;
           overflow-y: auto;
-          padding: 16px;
-          font-family: 'SF Mono', 'Monaco', 'Consolas', monospace;
-          font-size: 13px;
+          background: var(--bg-secondary);
         }
 
         .console-empty {
@@ -388,31 +487,15 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
           flex-direction: column;
           align-items: center;
           justify-content: center;
-          height: 150px;
+          padding: 24px;
           color: var(--text-muted);
-          text-align: center;
           gap: 8px;
-        }
-
-        .console-empty svg {
-          opacity: 0.4;
-        }
-
-        .console-empty p {
-          color: var(--text-secondary);
-          font-size: 14px;
-          font-weight: 500;
-        }
-
-        .console-empty span {
-          font-size: 12px;
         }
 
         .logs-list {
           list-style: none;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
+          margin: 0;
+          padding: 0;
         }
 
         .log-entry {
@@ -420,22 +503,27 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
           align-items: flex-start;
           gap: 8px;
           padding: 8px 12px;
-          background: var(--bg-secondary);
-          border-radius: var(--radius-sm);
+          border-bottom: 1px solid #f5f5f5;
+          font-size: 12px;
+          line-height: 1.5;
         }
 
         .log-time {
           color: var(--text-muted);
-          font-size: 12px;
-          flex-shrink: 0;
+          min-width: 72px;
+          font-family: monospace;
         }
 
         .log-badge {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 54px;
           padding: 2px 6px;
           border-radius: 4px;
           font-size: 10px;
           font-weight: 600;
-          flex-shrink: 0;
+          text-transform: uppercase;
         }
 
         .log-badge.info {
@@ -454,13 +542,20 @@ export function ReplayPanel({ caseId, goal, steps }: ReplayPanelProps) {
         }
 
         .log-badge.ai {
-          background: #F3E5F5;
-          color: #9C27B0;
+          background: var(--accent-light);
+          color: var(--accent-primary);
         }
 
         .log-message {
-          color: var(--text-primary);
           flex: 1;
+          color: var(--text-primary);
+          word-break: break-word;
+        }
+
+        @media (max-width: 768px) {
+          .result-item {
+            grid-template-columns: 1fr;
+          }
         }
       `}</style>
     </div>

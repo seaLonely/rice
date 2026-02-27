@@ -105,7 +105,7 @@ export function ConsolePanel({ logs: externalLogs }: ConsolePanelProps) {
             <polyline points="4,17 10,11 4,5" />
             <line x1="12" y1="19" x2="20" y2="19" />
           </svg>
-          <span>控制台</span>
+          <span>日志</span>
           <span className="log-count">{displayLogs.length} 条日志</span>
         </div>
         <div className="console-actions">

@@ -1,37 +1,293 @@
-import { useState } from "react";
-import { NewCaseForm, RecorderPanel, ReplayPanel, ConsolePanel } from "./features";
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { RecorderPanel, ReplayPanel, ConsolePanel } from "./features";
 
-type Tab = "cases" | "record" | "replay" | "console";
+type Tab = "record" | "replay" | "cases" | "logs" | "settings";
+
+type CaseItem = {
+  caseId: string;
+  startUrl: string;
+  goal: string;
+  createdAt: string;
+  updatedAt: string;
+  latestVersion: number;
+  tags: string[];
+};
+
+type TagItem = {
+  id: number;
+  name: string;
+  is_system: boolean;
+};
+
+type ReplayStep = {
+  node_id: string;
+  action: string;
+  selector?: string;
+  input?: string;
+  next: string[];
+};
+
+const SYSTEM_TAGS = ["smoke", "regression", "login", "payment", "search"];
+
+const TAB_ITEMS: Array<{ key: Tab; label: string }> = [
+  { key: "record", label: "录制" },
+  { key: "replay", label: "回放" },
+  { key: "cases", label: "用例" },
+  { key: "logs", label: "日志" },
+  { key: "settings", label: "设置" },
+];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<Tab>("cases");
-  const [currentCase, setCurrentCase] = useState<{ caseId: string; url: string; goal: string } | null>(null);
-  const [isRunning, setIsRunning] = useState(false);
+  const [activeTab, setActiveTab] = useState<Tab>("record");
+  const [cases, setCases] = useState<CaseItem[]>([]);
+  const [tags, setTags] = useState<TagItem[]>([]);
+  const [currentCaseId, setCurrentCaseId] = useState<string | null>(null);
+  const [detailCaseId, setDetailCaseId] = useState<string | null>(null);
+  const [detailSteps, setDetailSteps] = useState<ReplayStep[]>([]);
+  const [detailPlaywrightCode, setDetailPlaywrightCode] = useState("");
+  const [detailLoading, setDetailLoading] = useState(false);
 
-  const handleCreateCase = (data: { url: string; goal: string }) => {
-    const caseId = `case_${Date.now()}`;
-    setCurrentCase({ caseId, url: data.url, goal: data.goal });
-    setIsRunning(false);
+  const [searchKeyword, setSearchKeyword] = useState("");
+  const [tagFilters, setTagFilters] = useState<string[]>([]);
+  const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([]);
+  const [tagDraftByCase, setTagDraftByCase] = useState<Record<string, string>>({});
+
+  const [newTagName, setNewTagName] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadCases = async () => {
+    const result = await invoke<
+      Array<{
+        case_id: string;
+        start_url: string;
+        goal: string;
+        created_at: string;
+        updated_at: string;
+        latest_version: number;
+        tags: string[];
+      }>
+    >("list_cases");
+
+    setCases(
+      result.map((item) => ({
+        caseId: item.case_id,
+        startUrl: item.start_url,
+        goal: item.goal,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+        latestVersion: item.latest_version,
+        tags: item.tags,
+      }))
+    );
+  };
+
+  const loadTags = async () => {
+    const result = await invoke<TagItem[]>("list_tags");
+    if (result.length > 0) {
+      setTags(result);
+      return;
+    }
+    setTags(SYSTEM_TAGS.map((name, index) => ({ id: index + 1, name, is_system: true })));
+  };
+
+  const refreshData = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      await Promise.all([loadCases(), loadTags()]);
+    } catch (err) {
+      setError(`加载数据失败: ${err}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshData();
+  }, []);
+
+  useEffect(() => {
+    setSelectedCaseIds((prev) => prev.filter((id) => cases.some((item) => item.caseId === id)));
+
+    if (currentCaseId && !cases.some((item) => item.caseId === currentCaseId)) {
+      setCurrentCaseId(null);
+    }
+
+    if (detailCaseId && !cases.some((item) => item.caseId === detailCaseId)) {
+      setDetailCaseId(null);
+      setDetailSteps([]);
+      setDetailPlaywrightCode("");
+    }
+  }, [cases, currentCaseId, detailCaseId]);
+
+  const tagNames = useMemo(() => {
+    const names = tags.map((item) => item.name.trim().toLowerCase()).filter(Boolean);
+    return Array.from(new Set(names));
+  }, [tags]);
+
+  const systemTags = useMemo(
+    () => tags.filter((tag) => tag.is_system).map((tag) => tag.name),
+    [tags]
+  );
+
+  const customTags = useMemo(
+    () => tags.filter((tag) => !tag.is_system).map((tag) => tag.name),
+    [tags]
+  );
+
+  const currentCase = useMemo(
+    () => cases.find((item) => item.caseId === currentCaseId) ?? null,
+    [cases, currentCaseId]
+  );
+
+  const detailCase = useMemo(
+    () => cases.find((item) => item.caseId === detailCaseId) ?? null,
+    [cases, detailCaseId]
+  );
+
+  const filteredCases = useMemo(() => {
+    const keyword = searchKeyword.trim().toLowerCase();
+    return cases.filter((item) => {
+      const matchesKeyword =
+        keyword.length === 0 ||
+        item.caseId.toLowerCase().includes(keyword) ||
+        item.startUrl.toLowerCase().includes(keyword) ||
+        item.goal.toLowerCase().includes(keyword);
+
+      const matchesTags = tagFilters.length === 0 || item.tags.some((tag) => tagFilters.includes(tag));
+      return matchesKeyword && matchesTags;
+    });
+  }, [cases, searchKeyword, tagFilters]);
+
+  const replayCases = useMemo(() => {
+    const selected = cases.filter((item) => selectedCaseIds.includes(item.caseId));
+    if (selected.length > 0) {
+      return selected;
+    }
+    return currentCase ? [currentCase] : [];
+  }, [cases, selectedCaseIds, currentCase]);
+
+  const handleOpenCaseDetail = async (caseId: string) => {
+    setCurrentCaseId(caseId);
+    setDetailCaseId(caseId);
+    setDetailLoading(true);
+    setDetailSteps([]);
+    setDetailPlaywrightCode("");
+
+    try {
+      const [steps, playwrightCode] = await Promise.all([
+        invoke<ReplayStep[]>("get_case_replay_steps", { caseId }),
+        invoke<string | null>("get_case_playwright_code", { caseId }),
+      ]);
+      setDetailSteps(steps);
+      setDetailPlaywrightCode(playwrightCode || "");
+    } catch (err) {
+      setError(`加载用例详情失败: ${err}`);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const handleToggleCaseSelection = (caseId: string) => {
+    setSelectedCaseIds((prev) =>
+      prev.includes(caseId) ? prev.filter((id) => id !== caseId) : [...prev, caseId]
+    );
+  };
+
+  const handleSelectFilteredCases = () => {
+    const next = new Set(selectedCaseIds);
+    filteredCases.forEach((item) => next.add(item.caseId));
+    setSelectedCaseIds(Array.from(next));
+  };
+
+  const handleClearSelection = () => {
+    setSelectedCaseIds([]);
+  };
+
+  const toggleTagFilter = (tagName: string) => {
+    setTagFilters((prev) =>
+      prev.includes(tagName) ? prev.filter((tag) => tag !== tagName) : [...prev, tagName]
+    );
+  };
+
+  const handleUpdateCaseTags = async (caseId: string, nextTags: string[]) => {
+    try {
+      await invoke("update_case_tags", {
+        caseId,
+        tagNames: nextTags,
+      });
+      await refreshData();
+    } catch (err) {
+      setError(`更新标签失败: ${err}`);
+    }
+  };
+
+  const handleAddCaseTag = async (caseId: string) => {
+    const draft = (tagDraftByCase[caseId] || "").trim().toLowerCase();
+    if (!draft) {
+      return;
+    }
+
+    const testCase = cases.find((item) => item.caseId === caseId);
+    if (!testCase) {
+      return;
+    }
+
+    if (testCase.tags.includes(draft)) {
+      setTagDraftByCase((prev) => ({ ...prev, [caseId]: "" }));
+      return;
+    }
+
+    await handleUpdateCaseTags(caseId, [...testCase.tags, draft]);
+    setTagDraftByCase((prev) => ({ ...prev, [caseId]: "" }));
+  };
+
+  const handleCreateTag = async () => {
+    const normalized = newTagName.trim().toLowerCase();
+    if (!normalized) {
+      return;
+    }
+
+    if (tagNames.includes(normalized)) {
+      setNewTagName("");
+      return;
+    }
+
+    try {
+      await invoke("create_tag", { name: normalized });
+      setNewTagName("");
+      await loadTags();
+    } catch (err) {
+      setError(`创建标签失败: ${err}`);
+    }
+  };
+
+  const handleDeleteCustomTag = async (name: string) => {
+    try {
+      await invoke("delete_tag", { name });
+      setTagFilters((prev) => prev.filter((tag) => tag !== name));
+      await refreshData();
+    } catch (err) {
+      setError(`删除标签失败: ${err}`);
+    }
   };
 
   return (
     <div className="app-container">
-      {/* Header with Rice Pattern */}
       <header className="app-header">
         <div className="header-top">
           <div className="logo-section">
-            {/* Rice Grain Logo */}
             <div className="logo-icon">
               <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
-                {/* Rice bowl */}
-                <ellipse cx="20" cy="28" rx="14" ry="6" fill="#8B7355" opacity="0.2"/>
-                <path d="M6 20C6 16 10 12 20 12C30 12 34 16 34 20V24C34 26 30 28 20 28C10 28 6 26 6 24V20Z" fill="#F5F0E1" stroke="#D4A84B" strokeWidth="1.5"/>
-                {/* Rice grains inside */}
-                <ellipse cx="14" cy="18" rx="2" ry="4" fill="#FFFEF7" transform="rotate(-15 14 18)"/>
-                <ellipse cx="20" cy="17" rx="2" ry="4" fill="#FFFEF7"/>
-                <ellipse cx="26" cy="18" rx="2" ry="4" fill="#FFFEF7" transform="rotate(15 26 18)"/>
-                <ellipse cx="17" cy="21" rx="1.5" ry="3" fill="#FFFEF7" transform="rotate(-8 17 21)"/>
-                <ellipse cx="23" cy="21" rx="1.5" ry="3" fill="#FFFEF7" transform="rotate(8 23 21)"/>
+                <ellipse cx="20" cy="28" rx="14" ry="6" fill="#8B7355" opacity="0.2" />
+                <path
+                  d="M6 20C6 16 10 12 20 12C30 12 34 16 34 20V24C34 26 30 28 20 28C10 28 6 26 6 24V20Z"
+                  fill="#F5F0E1"
+                  stroke="#D4A84B"
+                  strokeWidth="1.5"
+                />
               </svg>
             </div>
             <div className="logo-text">
@@ -40,104 +296,37 @@ export default function App() {
             </div>
           </div>
 
-          {/* Tab Navigation */}
           <nav className="tab-nav">
-            <button
-              className={`tab-button ${activeTab === "cases" ? "active" : ""}`}
-              onClick={() => setActiveTab("cases")}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                <polyline points="14,2 14,8 20,8"/>
-              </svg>
-              测试用例
-            </button>
-            <button
-              className={`tab-button ${activeTab === "record" ? "active" : ""}`}
-              onClick={() => setActiveTab("record")}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <circle cx="12" cy="12" r="10"/>
-                <circle cx="12" cy="12" r="3" fill="currentColor"/>
-              </svg>
-              录制
-            </button>
-            <button
-              className={`tab-button ${activeTab === "replay" ? "active" : ""}`}
-              onClick={() => setActiveTab("replay")}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <polygon points="5,3 19,12 5,21" fill="currentColor"/>
-              </svg>
-              回放
-            </button>
-            <button
-              className={`tab-button ${activeTab === "console" ? "active" : ""}`}
-              onClick={() => setActiveTab("console")}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <polyline points="4,17 10,11 4,5"/>
-                <line x1="12" y1="19" x2="20" y2="19"/>
-              </svg>
-              控制台
-            </button>
+            {TAB_ITEMS.map((item) => (
+              <button
+                key={item.key}
+                className={`tab-button ${activeTab === item.key ? "active" : ""}`}
+                onClick={() => setActiveTab(item.key)}
+              >
+                {item.label}
+              </button>
+            ))}
           </nav>
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="app-main">
         <div className="content-wrapper">
-          {activeTab === "cases" && (
-            <section className="animate-fade-in">
-              <div className="section-header">
-                <h2>创建新测试用例</h2>
-                <p className="section-description">定义 URL 和测试目标，开始录制浏览器自动化步骤</p>
-              </div>
-              <div className="glass-card form-card">
-                <NewCaseForm onSubmit={handleCreateCase} />
-              </div>
-
-              {currentCase && (
-                <div className="glass-card current-case-card animate-fade-in">
-                  <div className="case-header">
-                    <h3>
-                      <span className="rice-icon">🌾</span>
-                      当前用例
-                    </h3>
-                    {isRunning && <span className="status-badge running">运行中</span>}
-                  </div>
-                  <div className="case-details">
-                    <div className="case-item">
-                      <span className="case-label">用例 ID</span>
-                      <span className="case-value chip">{currentCase.caseId}</span>
-                    </div>
-                    <div className="case-item">
-                      <span className="case-label">URL</span>
-                      <span className="case-value url">{currentCase.url}</span>
-                    </div>
-                    <div className="case-item">
-                      <span className="case-label">目标</span>
-                      <span className="case-value">{currentCase.goal}</span>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </section>
-          )}
-
           {activeTab === "record" && (
             <section className="animate-fade-in">
               <div className="section-header">
                 <h2>录制浏览器操作</h2>
-                <p className="section-description">录制您的浏览器交互以创建自动化测试步骤</p>
+                <p className="section-description">停止录制后先预览，再决定是否保存为用例</p>
               </div>
               <div className="glass-card">
-                <RecorderPanel onCaseCreated={(caseData) => {
-                  const caseId = `case_${Date.now()}`;
-                  setCurrentCase({ caseId, url: caseData.url, goal: caseData.goal });
-                  setIsRunning(false);
-                }} />
+                <RecorderPanel
+                  availableTags={tagNames.length > 0 ? tagNames : SYSTEM_TAGS}
+                  onCaseCreated={async (caseData) => {
+                    await refreshData();
+                    await handleOpenCaseDetail(caseData.caseId);
+                    setActiveTab("cases");
+                  }}
+                />
               </div>
             </section>
           )}
@@ -145,58 +334,258 @@ export default function App() {
           {activeTab === "replay" && (
             <section className="animate-fade-in">
               <div className="section-header">
-                <h2>回放测试用例</h2>
-                <p className="section-description">运行录制的测试用例，AI 自动判断目标是否达成</p>
+                <h2>批量回放</h2>
+                <p className="section-description">串行执行，单用例失败后继续后续用例，最终统一汇总</p>
               </div>
               <div className="glass-card">
-                {currentCase ? (
-                  <ReplayPanel caseId={currentCase.caseId} goal={currentCase.goal} />
-                ) : (
-                  <div className="empty-state">
-                    <div className="empty-icon">
-                      <svg width="64" height="64" viewBox="0 0 64 64" fill="none">
-                        <circle cx="32" cy="32" r="28" stroke="#E0E0E0" strokeWidth="2"/>
-                        <polygon points="26,20 44,32 26,44" fill="#BDBDBD"/>
-                      </svg>
-                    </div>
-                    <p>请先创建测试用例</p>
-                    <button className="glass-button primary" onClick={() => setActiveTab("cases")}>
-                      创建用例
-                    </button>
-                  </div>
-                )}
+                <ReplayPanel
+                  cases={replayCases.map((item) => ({
+                    caseId: item.caseId,
+                    goal: item.goal,
+                    tags: item.tags,
+                  }))}
+                />
               </div>
             </section>
           )}
 
-          {activeTab === "console" && (
+          {activeTab === "cases" && (
             <section className="animate-fade-in">
+              <div className="section-header">
+                <h2>用例管理</h2>
+                <p className="section-description">支持标签分类、筛选、详情查看、批量选择与回归回放</p>
+              </div>
+
+              <div className="glass-card case-manager-card">
+                <div className="manager-toolbar">
+                  <input
+                    className="glass-input"
+                    placeholder="搜索用例 ID / URL / 目标"
+                    value={searchKeyword}
+                    onChange={(e) => setSearchKeyword(e.target.value)}
+                  />
+                  <div className="manager-actions">
+                    <button className="glass-button" onClick={handleSelectFilteredCases}>全选筛选结果</button>
+                    <button className="glass-button" onClick={handleClearSelection}>清空选择</button>
+                    <button className="glass-button primary" onClick={() => setActiveTab("replay")}>批量回放</button>
+                  </div>
+                </div>
+
+                <div className="tag-filter-row">
+                  {tagNames.map((tag) => (
+                    <button
+                      key={tag}
+                      className={`chip tag-chip ${tagFilters.includes(tag) ? "active" : ""}`}
+                      onClick={() => toggleTagFilter(tag)}
+                    >
+                      #{tag}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="selection-summary">
+                  已选择 {selectedCaseIds.length} 条用例，支持手动勾选 + 筛选后全选。
+                </div>
+
+                {loading ? (
+                  <div className="empty-state small"><p>正在加载用例...</p></div>
+                ) : filteredCases.length === 0 ? (
+                  <div className="empty-state small"><p>暂无匹配用例</p></div>
+                ) : (
+                  <ul className="case-list">
+                    {filteredCases.map((item) => (
+                      <li key={item.caseId} className="case-list-item">
+                        <div className="case-main-row">
+                          <label className="case-select">
+                            <input
+                              type="checkbox"
+                              checked={selectedCaseIds.includes(item.caseId)}
+                              onChange={() => handleToggleCaseSelection(item.caseId)}
+                            />
+                            <span>{item.caseId}</span>
+                          </label>
+                          <div className="case-actions">
+                            <button className="glass-button" onClick={() => setCurrentCaseId(item.caseId)}>设为当前回放</button>
+                            <button className="glass-button" onClick={() => handleOpenCaseDetail(item.caseId)}>查看详情</button>
+                          </div>
+                        </div>
+
+                        <div className="case-meta-row">
+                          <span className="case-label">URL: {item.startUrl}</span>
+                          <span className="case-label">目标: {item.goal}</span>
+                          <span className="case-label">版本: v{item.latestVersion}</span>
+                          <span className="case-label">更新时间: {item.updatedAt}</span>
+                        </div>
+
+                        <div className="case-tags-row">
+                          {item.tags.length === 0 && <span className="case-label">暂无标签</span>}
+                          {item.tags.map((tag) => (
+                            <button
+                              key={`${item.caseId}-${tag}`}
+                              className="chip removable-chip"
+                              onClick={() => handleUpdateCaseTags(item.caseId, item.tags.filter((t) => t !== tag))}
+                            >
+                              #{tag} ×
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="case-tag-editor">
+                          <input
+                            className="glass-input"
+                            placeholder="添加标签，回车保存"
+                            value={tagDraftByCase[item.caseId] || ""}
+                            onChange={(e) =>
+                              setTagDraftByCase((prev) => ({ ...prev, [item.caseId]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleAddCaseTag(item.caseId);
+                              }
+                            }}
+                          />
+                          <button className="glass-button" onClick={() => handleAddCaseTag(item.caseId)}>添加标签</button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {detailCase && (
+                <div className="glass-card detail-card animate-fade-in">
+                  <div className="case-header">
+                    <h3>用例详情</h3>
+                    <span className="chip primary">{detailCase.caseId}</span>
+                  </div>
+
+                  <div className="case-details">
+                    <div className="case-item">
+                      <span className="case-label">起始 URL</span>
+                      <span className="case-value url">{detailCase.startUrl}</span>
+                    </div>
+                    <div className="case-item">
+                      <span className="case-label">测试目标</span>
+                      <span className="case-value">{detailCase.goal}</span>
+                    </div>
+                    <div className="case-item">
+                      <span className="case-label">最新版本</span>
+                      <span className="case-value">v{detailCase.latestVersion}</span>
+                    </div>
+                    <div className="case-item">
+                      <span className="case-label">标签</span>
+                      <span className="case-value">{detailCase.tags.length > 0 ? detailCase.tags.join(", ") : "暂无"}</span>
+                    </div>
+                  </div>
+
+                  <div className="detail-steps">
+                    <h4>回放步骤预览</h4>
+                    {detailLoading ? (
+                      <p className="muted-text">正在加载步骤...</p>
+                    ) : detailSteps.length === 0 ? (
+                      <p className="muted-text">该用例暂无可回放步骤</p>
+                    ) : (
+                      <ol className="detail-step-list">
+                        {detailSteps.map((step, index) => (
+                          <li key={step.node_id || `${step.action}-${index}`} className="detail-step-item">
+                            <span className="chip">{index + 1}</span>
+                            <span className="case-value">{step.action}</span>
+                            <span className="case-label">{step.selector || "(无选择器)"}</span>
+                            {step.input != null && (
+                              <code className="detail-input">输入: {step.input === "" ? "(空字符串)" : step.input}</code>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+
+                  <div className="detail-steps">
+                    <h4>已保存 Playwright 代码</h4>
+                    {detailLoading ? (
+                      <p className="muted-text">正在加载代码...</p>
+                    ) : !detailPlaywrightCode ? (
+                      <p className="muted-text">该用例暂无已保存的 Playwright 代码</p>
+                    ) : (
+                      <pre className="detail-script-code">{detailPlaywrightCode}</pre>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {activeTab === "logs" && (
+            <section className="animate-fade-in">
+              <div className="section-header">
+                <h2>日志</h2>
+                <p className="section-description">查看录制与回放的全过程日志</p>
+              </div>
               <div className="glass-card console-card">
                 <ConsolePanel />
               </div>
             </section>
           )}
+
+          {activeTab === "settings" && (
+            <section className="animate-fade-in">
+              <div className="section-header">
+                <h2>设置</h2>
+                <p className="section-description">管理预置标签与自定义标签</p>
+              </div>
+
+              <div className="glass-card settings-card">
+                <div className="settings-block">
+                  <h3>新增自定义标签</h3>
+                  <div className="settings-row">
+                    <input
+                      className="glass-input"
+                      placeholder="例如：critical-path"
+                      value={newTagName}
+                      onChange={(e) => setNewTagName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleCreateTag();
+                        }
+                      }}
+                    />
+                    <button className="glass-button primary" onClick={handleCreateTag}>新增标签</button>
+                  </div>
+                </div>
+
+                <div className="settings-block">
+                  <h3>预置标签</h3>
+                  <div className="tag-filter-row">
+                    {systemTags.map((tag) => (
+                      <span key={tag} className="chip readonly-chip">#{tag}</span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="settings-block">
+                  <h3>自定义标签</h3>
+                  {customTags.length === 0 ? (
+                    <p className="muted-text">暂无自定义标签</p>
+                  ) : (
+                    <ul className="settings-tag-list">
+                      {customTags.map((tag) => (
+                        <li key={tag} className="settings-tag-item">
+                          <span className="chip">#{tag}</span>
+                          <button className="glass-button" onClick={() => handleDeleteCustomTag(tag)}>删除</button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {error && <div className="glass-card error-banner">{error}</div>}
         </div>
       </main>
-
-      {/* Footer */}
-      <footer className="app-footer">
-        <div className="footer-content glass-card">
-          <div className="footer-header">
-            <h3>运行历史</h3>
-            <span className="footer-badge">0 次运行</span>
-          </div>
-          <div className="empty-state small">
-            <div className="rice-decorations">
-              <span className="rice-grain animated" style={{ animationDelay: '0s' }}></span>
-              <span className="rice-grain animated" style={{ animationDelay: '0.5s' }}></span>
-              <span className="rice-grain animated" style={{ animationDelay: '1s' }}></span>
-            </div>
-            <p>暂无运行记录</p>
-            <span className="hint-text">创建用例并运行测试以查看历史</span>
-          </div>
-        </div>
-      </footer>
 
       <style>{`
         .app-container {
@@ -206,10 +595,9 @@ export default function App() {
           background: var(--bg-primary);
         }
 
-        /* Header Styles */
         .app-header {
           background: var(--bg-secondary);
-          border-bottom: 1px solid #E0E0E0;
+          border-bottom: 1px solid #e0e0e0;
           position: sticky;
           top: 0;
           z-index: 100;
@@ -258,7 +646,6 @@ export default function App() {
           color: var(--text-muted);
         }
 
-        /* Tab Navigation */
         .tab-nav {
           display: flex;
           gap: 4px;
@@ -267,14 +654,13 @@ export default function App() {
           border-radius: var(--radius-lg);
         }
 
-        /* Main Content */
         .app-main {
           flex: 1;
           padding: 24px;
         }
 
         .content-wrapper {
-          max-width: 800px;
+          max-width: 980px;
           margin: 0 auto;
         }
 
@@ -294,49 +680,133 @@ export default function App() {
           font-size: 14px;
         }
 
-        /* Form Card */
-        .form-card {
-          padding: 24px;
+        .case-manager-card {
+          margin-top: 16px;
+          padding: 20px;
         }
 
-        /* Current Case Card */
-        .current-case-card {
-          margin-top: 20px;
-          padding: 20px;
+        .manager-toolbar {
+          display: grid;
+          grid-template-columns: 1fr auto;
+          gap: 12px;
+        }
+
+        .manager-actions {
+          display: flex;
+          gap: 8px;
+        }
+
+        .tag-filter-row {
+          margin-top: 12px;
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+
+        .tag-chip {
+          border: 1px solid transparent;
+          cursor: pointer;
+        }
+
+        .tag-chip.active {
+          border-color: var(--accent-primary);
+          background: var(--accent-light);
+          color: var(--accent-primary);
+        }
+
+        .selection-summary {
+          margin-top: 12px;
+          font-size: 13px;
+          color: var(--text-secondary);
+        }
+
+        .case-list {
+          margin-top: 12px;
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+
+        .case-list-item {
+          border: 1px solid #ededed;
+          border-radius: var(--radius-md);
+          padding: 12px;
+          background: var(--bg-secondary);
+        }
+
+        .case-main-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+        }
+
+        .case-select {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font-weight: 600;
+          color: var(--text-primary);
+        }
+
+        .case-actions {
+          display: flex;
+          gap: 8px;
+        }
+
+        .case-meta-row {
+          margin-top: 8px;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .case-tags-row {
+          margin-top: 8px;
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+        }
+
+        .removable-chip {
+          border: none;
+          cursor: pointer;
+        }
+
+        .case-tag-editor {
+          margin-top: 10px;
+          display: grid;
+          grid-template-columns: 1fr auto;
+          gap: 8px;
+        }
+
+        .detail-card {
+          margin-top: 16px;
+          padding: 16px;
           border-left: 3px solid var(--accent-primary);
         }
 
         .case-header {
           display: flex;
-          align-items: center;
           justify-content: space-between;
-          margin-bottom: 16px;
-        }
-
-        .case-header h3 {
-          display: flex;
           align-items: center;
-          gap: 8px;
-          font-size: 16px;
-          color: var(--text-primary);
-        }
-
-        .rice-icon {
-          font-size: 18px;
+          margin-bottom: 12px;
         }
 
         .case-details {
           display: flex;
           flex-direction: column;
-          gap: 12px;
+          gap: 8px;
         }
 
         .case-item {
           display: flex;
           justify-content: space-between;
           align-items: center;
-          padding: 10px 0;
-          border-bottom: 1px solid #F0F0F0;
+          border-bottom: 1px solid #f0f0f0;
+          padding: 6px 0;
+          gap: 16px;
         }
 
         .case-item:last-child {
@@ -346,85 +816,172 @@ export default function App() {
         .case-label {
           color: var(--text-secondary);
           font-size: 13px;
+          overflow-wrap: anywhere;
         }
 
         .case-value {
           color: var(--text-primary);
-          font-size: 14px;
+          font-size: 13px;
           font-weight: 500;
+          overflow-wrap: anywhere;
         }
 
         .case-value.url {
           color: var(--accent-primary);
         }
 
-        /* Console Card */
+        .detail-steps {
+          margin-top: 12px;
+        }
+
+        .detail-steps h4 {
+          margin-bottom: 8px;
+        }
+
+        .detail-step-list {
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+
+        .detail-step-item {
+          display: grid;
+          grid-template-columns: auto auto 1fr;
+          align-items: center;
+          gap: 8px;
+          padding: 8px;
+          border-radius: var(--radius-sm);
+          background: var(--bg-tertiary);
+        }
+
+        .detail-input {
+          grid-column: 1 / -1;
+          padding: 6px 8px;
+          border-radius: var(--radius-sm);
+          background: #101010;
+          color: #f5f5f5;
+          font-size: 12px;
+          overflow-x: auto;
+        }
+
+        .detail-script-code {
+          background: #151515;
+          color: #f3f3f3;
+          border-radius: 8px;
+          padding: 12px;
+          font-size: 12px;
+          line-height: 1.5;
+          overflow: auto;
+          max-height: 360px;
+        }
+
+        .settings-card {
+          padding: 20px;
+          display: flex;
+          flex-direction: column;
+          gap: 16px;
+        }
+
+        .settings-block {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+
+        .settings-row {
+          display: grid;
+          grid-template-columns: 1fr auto;
+          gap: 8px;
+        }
+
+        .settings-tag-list {
+          list-style: none;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          margin: 0;
+          padding: 0;
+        }
+
+        .settings-tag-item {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 8px;
+          padding: 8px;
+          border-radius: var(--radius-sm);
+          background: var(--bg-tertiary);
+        }
+
+        .readonly-chip {
+          opacity: 0.8;
+        }
+
+        .muted-text {
+          color: var(--text-secondary);
+          font-size: 13px;
+        }
+
+        .error-banner {
+          margin-top: 16px;
+          padding: 12px;
+          border-left: 3px solid var(--error);
+          color: var(--error);
+          font-size: 13px;
+        }
+
         .console-card {
           overflow: hidden;
         }
 
-        /* Footer */
-        .app-footer {
-          padding: 24px;
-          background: var(--bg-tertiary);
-          border-top: 1px solid #E0E0E0;
-        }
-
-        .footer-content {
-          padding: 20px;
-          max-width: 800px;
-          margin: 0 auto;
-        }
-
-        .footer-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          margin-bottom: 16px;
-        }
-
-        .footer-header h3 {
-          font-size: 15px;
-          color: var(--text-primary);
-        }
-
-        .footer-badge {
-          padding: 4px 10px;
-          background: var(--bg-tertiary);
-          border-radius: 12px;
-          font-size: 12px;
-          color: var(--text-secondary);
-        }
-
-        .rice-decorations {
-          display: flex;
-          gap: 8px;
-          margin-bottom: 12px;
-        }
-
-        .hint-text {
-          font-size: 13px;
-          color: var(--text-muted);
-        }
-
-        .empty-state.small {
-          padding: 24px;
-        }
-
-        .empty-icon {
-          margin-bottom: 8px;
-        }
-
-        /* Responsive */
         @media (max-width: 768px) {
           .header-top {
             flex-direction: column;
             gap: 16px;
+            align-items: stretch;
           }
 
           .tab-nav {
+            overflow-x: auto;
+          }
+
+          .manager-toolbar {
+            grid-template-columns: 1fr;
+          }
+
+          .manager-actions {
+            flex-wrap: wrap;
+          }
+
+          .case-main-row {
+            flex-direction: column;
+            align-items: flex-start;
+          }
+
+          .case-actions {
             width: 100%;
-            justify-content: center;
+          }
+
+          .case-actions .glass-button {
+            flex: 1;
+          }
+
+          .case-tag-editor {
+            grid-template-columns: 1fr;
+          }
+
+          .case-item {
+            flex-direction: column;
+            align-items: flex-start;
+          }
+
+          .detail-step-item {
+            grid-template-columns: auto 1fr;
+          }
+
+          .settings-row {
+            grid-template-columns: 1fr;
           }
 
           .app-main {

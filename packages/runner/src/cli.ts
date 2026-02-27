@@ -5,7 +5,7 @@ import { parseArgs } from "util";
 interface Step {
   node_id: string;
   action: string;
-  target?: { candidates: Array<{ type: string; value: string }> };
+  selector?: string;
   input?: string;
   next: string[];
 }
@@ -23,6 +23,154 @@ interface ReplayOptions {
   aiJudge?: boolean;
 }
 
+const RECORDER_SCRIPT = `
+(() => {
+  if (window.__riceRecorderInstalled) return;
+  window.__riceRecorderInstalled = true;
+
+  function escapeCss(value) {
+    if (window.CSS && typeof window.CSS.escape === "function") {
+      return window.CSS.escape(value);
+    }
+    return String(value).replace(/["\\\\]/g, "\\\\$&");
+  }
+
+  function isUniqueSelector(selector) {
+    if (!selector) return false;
+    try {
+      return document.querySelectorAll(selector).length === 1;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function withNthOfType(el, base) {
+    const parent = el.parentElement;
+    if (!parent) return base;
+    const siblings = Array.from(parent.children).filter(c => c.tagName === el.tagName);
+    if (siblings.length <= 1) return base;
+    const index = siblings.indexOf(el) + 1;
+    return base + ":nth-of-type(" + index + ")";
+  }
+
+  function buildPathSelector(el) {
+    let current = el;
+    const segments = [];
+    let depth = 0;
+
+    while (current && current.tagName && depth < 6) {
+      let part = current.tagName.toLowerCase();
+      const id = current.id;
+
+      if (id) {
+        part = "#" + escapeCss(id);
+        segments.unshift(part);
+        return segments.join(" > ");
+      }
+
+      const className = typeof current.className === "string" ? current.className : "";
+      const classes = className
+        .split(" ")
+        .map(c => c.trim())
+        .filter(c => c && !c.includes(":"))
+        .slice(0, 2);
+
+      if (classes.length > 0) {
+        part += "." + classes.map(escapeCss).join(".");
+      }
+
+      part = withNthOfType(current, part);
+      segments.unshift(part);
+
+      const candidate = segments.join(" > ");
+      if (isUniqueSelector(candidate)) {
+        return candidate;
+      }
+
+      current = current.parentElement;
+      depth++;
+    }
+
+    return segments.join(" > ");
+  }
+
+  function getSelector(el) {
+    if (!el || !el.tagName) return "";
+    if (el.getAttribute && el.getAttribute("data-testid")) {
+      const selector = '[data-testid="' + el.getAttribute("data-testid") + '"]';
+      if (isUniqueSelector(selector)) return selector;
+    }
+    if (el.id) {
+      const selector = "#" + escapeCss(el.id);
+      if (isUniqueSelector(selector)) return selector;
+    }
+    if (el.name) {
+      const selector = el.tagName.toLowerCase() + '[name="' + el.name + '"]';
+      if (isUniqueSelector(selector)) return selector;
+    }
+    const ariaLabel = el.getAttribute ? el.getAttribute("aria-label") : "";
+    if (ariaLabel) {
+      const selector = el.tagName.toLowerCase() + '[aria-label="' + ariaLabel + '"]';
+      if (isUniqueSelector(selector)) return selector;
+    }
+    if (el.className && typeof el.className === "string") {
+      const classes = el.className.split(" ").filter(c => c && !c.includes(":"));
+      if (classes.length > 0) {
+        const selector = "." + classes.slice(0, 2).map(escapeCss).join(".");
+        if (isUniqueSelector(selector)) return selector;
+      }
+    }
+    const tagSelector = withNthOfType(el, el.tagName.toLowerCase());
+    if (isUniqueSelector(tagSelector)) return tagSelector;
+    return buildPathSelector(el);
+  }
+
+  let lastClickTime = 0;
+
+  function sendAction(action, selector, value) {
+    console.log("[RICE] " + JSON.stringify({ type: "action", action, selector, value }));
+  }
+
+  document.addEventListener("click", function(e) {
+    const now = Date.now();
+    if (now - lastClickTime < 100) return;
+    lastClickTime = now;
+    const selector = getSelector(e.target);
+    sendAction("click", selector, null);
+  }, true);
+
+  let activeInput = null;
+  let initialValue = "";
+
+  document.addEventListener("focus", function(e) {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") {
+      activeInput = e.target;
+      initialValue = e.target.value || "";
+    }
+  }, true);
+
+  document.addEventListener("blur", function(e) {
+    if ((e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") && activeInput === e.target) {
+      const currentValue = e.target.value || "";
+      if (currentValue !== initialValue && currentValue.length > 0) {
+        const selector = getSelector(e.target);
+        sendAction("type", selector, currentValue);
+      }
+      activeInput = null;
+    }
+  }, true);
+
+  document.addEventListener("keydown", function(e) {
+    if (e.key === "Enter" && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
+      const selector = getSelector(e.target);
+      sendAction("press_enter", selector, null);
+    }
+  }, true);
+
+  console.log("[RICE] Recorder script loaded");
+})();
+`;
+
 async function recordMode(options: RecordOptions) {
   const { chromium } = await import("playwright");
 
@@ -35,13 +183,67 @@ async function recordMode(options: RecordOptions) {
     })
   );
 
-  const browser = await chromium.launch({
-    headless: false,
-    args: ["--start-maximized"],
-  });
+  let browser;
+  try {
+    browser = await chromium.launch({
+      channel: "chromium",
+      headless: false,
+      args: ["--start-maximized"],
+    });
+  } catch (error: any) {
+    console.log(
+      JSON.stringify({
+        type: "log",
+        level: "warning",
+        message: `chromium channel launch failed, fallback to default: ${error.message}`,
+        timestamp: new Date().toISOString(),
+      })
+    );
+    browser = await chromium.launch({
+      headless: false,
+      args: ["--start-maximized"],
+    });
+  }
 
   const context = await browser.newContext();
   const page = await context.newPage();
+
+  const steps: Step[] = [];
+  let stepCounter = 0;
+
+  // Handle console messages from the page
+  page.on("console", (msg) => {
+    const text = msg.text();
+    if (text.startsWith("[RICE] ")) {
+      try {
+        const data = JSON.parse(text.substring(7));
+        if (data.type === "action") {
+          stepCounter++;
+          const step: Step = {
+            node_id: `step_${Date.now()}_${stepCounter}`,
+            action: data.action,
+            selector: data.selector,
+            input: data.value,
+            next: [],
+          };
+          steps.push(step);
+
+          console.log(
+            JSON.stringify({
+              type: "step",
+              action: data.action,
+              selector: data.selector,
+              input: data.value,
+              node_id: step.node_id,
+              timestamp: new Date().toISOString(),
+            })
+          );
+        }
+      } catch (e) {
+        // Not JSON, ignore
+      }
+    }
+  });
 
   console.log(
     JSON.stringify({
@@ -52,99 +254,17 @@ async function recordMode(options: RecordOptions) {
     })
   );
 
-  await page.goto(options.url);
+  await page.goto(options.url, { waitUntil: "domcontentloaded" });
 
-  const steps: Step[] = [];
+  // Inject the recording script after page load
+  await page.evaluate(RECORDER_SCRIPT);
 
-  // 监听点击事件
-  page.on("click", async (data) => {
-    try {
-      const target = data.target();
-      const selector = await target.evaluate((el: Element) => {
-        // 生成稳定的 CSS 选择器
-        if (el.id) return `#${el.id}`;
-        if (el.className && typeof el.className === "string") {
-          return el.className
-            .split(" ")
-            .filter((c) => c)
-            .map((c: string) => `.${c}`)
-            .join("");
-        }
-        return el.tagName.toLowerCase();
-      });
-
-      const step: Step = {
-        node_id: `step_${Date.now()}`,
-        action: "click",
-        target: { candidates: [{ type: "css", value: selector }] },
-        next: [],
-      };
-      steps.push(step);
-
-      console.log(
-        JSON.stringify({
-          type: "step",
-          action: "click",
-          selector,
-          node_id: step.node_id,
-          timestamp: new Date().toISOString(),
-        })
-      );
-    } catch (error) {
-      console.log(
-        JSON.stringify({
-          type: "log",
-          level: "error",
-          message: `Click event error: ${error}`,
-          timestamp: new Date().toISOString(),
-        })
-      );
-    }
-  });
-
-  // 监听输入事件
-  page.on("input", async (data) => {
-    try {
-      const target = data.target();
-      const selector = await target.evaluate((el: Element) => {
-        if (el.id) return `#${el.id}`;
-        if (el.className && typeof el.className === "string") {
-          return el.className
-            .split(" ")
-            .filter((c) => c)
-            .map((c: string) => `.${c}`)
-            .join("");
-        }
-        return el.tagName.toLowerCase();
-      });
-
-      const step: Step = {
-        node_id: `step_${Date.now()}`,
-        action: "type",
-        target: { candidates: [{ type: "css", value: selector }] },
-        input: "[user input]",
-        next: [],
-      };
-      steps.push(step);
-
-      console.log(
-        JSON.stringify({
-          type: "step",
-          action: "type",
-          selector,
-          node_id: step.node_id,
-          timestamp: new Date().toISOString(),
-        })
-      );
-    } catch (error) {
-      console.log(
-        JSON.stringify({
-          type: "log",
-          level: "error",
-          message: `Input event error: ${error}`,
-          timestamp: new Date().toISOString(),
-        })
-      );
+  // Re-inject on navigation
+  page.on("framenavigated", async (frame) => {
+    if (frame === page.mainFrame()) {
+      try {
+        await frame.evaluate(RECORDER_SCRIPT);
+      } catch {}
     }
   });
 
@@ -159,13 +279,12 @@ async function recordMode(options: RecordOptions) {
     JSON.stringify({
       type: "log",
       level: "info",
-      message:
-        "录制已开始，请在浏览器中操作。完成后按 Ctrl+C 停止。",
+      message: "录制已开始，请在浏览器中操作。完成后点击停止录制。",
       timestamp: new Date().toISOString(),
     })
   );
 
-  // 保持进程运行，直到用户中断
+  // Keep the process running
   await new Promise(() => {});
 }
 
@@ -200,15 +319,27 @@ async function replayMode(options: ReplayOptions) {
     );
 
     try {
+      const selector = step.selector;
+
       switch (step.action) {
         case "navigate":
-          await page.goto(step.target?.candidates?.[0]?.value || step.input || "");
+          await page.goto(selector || step.input || "");
           break;
         case "click":
-          await page.click(step.target?.candidates?.[0]?.value, { timeout: 5000 });
+          if (selector) {
+            await page.click(selector, { timeout: 5000 });
+          }
           break;
         case "type":
-          await page.fill(step.target?.candidates?.[0]?.value, step.input || "");
+          if (selector && step.input) {
+            await page.fill(selector, step.input);
+          }
+          break;
+        case "press_enter":
+          if (selector) {
+            await page.focus(selector);
+            await page.keyboard.press("Enter");
+          }
           break;
       }
 
@@ -222,6 +353,8 @@ async function replayMode(options: ReplayOptions) {
           timestamp: new Date().toISOString(),
         })
       );
+
+      await page.waitForTimeout(300);
     } catch (error: any) {
       errors.push(`Step ${i + 1} (${step.action}): ${error.message}`);
 
@@ -238,13 +371,13 @@ async function replayMode(options: ReplayOptions) {
     }
   }
 
-  // AI Judge evaluation if goal is provided
+  // AI Judge
   if (options.goal && options.aiJudge !== false) {
     console.log(
       JSON.stringify({
         type: "log",
         level: "info",
-        message: "正在调用 AI Judge 进行目标判断...",
+        message: "正在调用 AI Judge...",
         timestamp: new Date().toISOString(),
       })
     );
@@ -254,24 +387,12 @@ async function replayMode(options: ReplayOptions) {
       const title = await page.title();
       const content = await page.content();
 
-      // Extract signals from page
-      const signals: string[] = [
-        `url: ${finalUrl}`,
-        `title: ${title}`,
-      ];
+      const signals: string[] = [`url: ${finalUrl}`, `title: ${title}`];
 
-      // Simple heuristic signals
       if (content.includes("dashboard") || content.includes("仪表盘")) {
         signals.push("page contains dashboard");
       }
-      if (content.includes("welcome") || content.includes("欢迎")) {
-        signals.push("page contains welcome message");
-      }
-      if (content.includes("error") || content.includes("错误")) {
-        signals.push("page contains error");
-      }
 
-      // Import AI Judge
       const { AIJudge } = await import("./ai/judgeImpl.js");
       const { MinimaxProvider } = await import("./llm/minimax.js");
 
@@ -293,15 +414,6 @@ async function replayMode(options: ReplayOptions) {
             verdict: verdict.verdict,
             reason: verdict.reason,
             confidence: verdict.confidence,
-            timestamp: new Date().toISOString(),
-          })
-        );
-      } else {
-        console.log(
-          JSON.stringify({
-            type: "log",
-            level: "warn",
-            message: "MINIMAX_API_KEY not set, skipping AI judge",
             timestamp: new Date().toISOString(),
           })
         );
@@ -348,9 +460,7 @@ async function main() {
   switch (command) {
     case "record": {
       if (!values.caseId || !values.url || !values.goal) {
-        console.error(
-          "Missing required options: --caseId, --url, --goal"
-        );
+        console.error("Missing required options: --caseId, --url, --goal");
         process.exit(1);
       }
       await recordMode({
