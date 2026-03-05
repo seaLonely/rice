@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { RecorderPanel, ReplayPanel, ConsolePanel } from "./features";
+import { RecorderPanel, ReplayPanel, ConsolePanel, addLog as addGlobalLog } from "./features";
 
 type Tab = "record" | "replay" | "cases" | "logs" | "settings";
 
@@ -20,6 +20,20 @@ type TagItem = {
   is_system: boolean;
 };
 
+type InstallDependenciesOutput = {
+  success: boolean;
+  message: string;
+  logs: string[];
+};
+
+type RuntimeDependencyStatus = {
+  installed: boolean;
+  message: string;
+  runtime_dir: string;
+  node_version?: string | null;
+  playwright_version?: string | null;
+};
+
 type ReplayStep = {
   node_id: string;
   action: string;
@@ -27,8 +41,6 @@ type ReplayStep = {
   input?: string;
   next: string[];
 };
-
-const SYSTEM_TAGS = ["smoke", "regression", "login", "payment", "search"];
 
 const TAB_ITEMS: Array<{ key: Tab; label: string }> = [
   { key: "record", label: "录制" },
@@ -47,6 +59,7 @@ export default function App() {
   const [detailSteps, setDetailSteps] = useState<ReplayStep[]>([]);
   const [detailPlaywrightCode, setDetailPlaywrightCode] = useState("");
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailCardRef = useRef<HTMLDivElement | null>(null);
 
   const [searchKeyword, setSearchKeyword] = useState("");
   const [tagFilters, setTagFilters] = useState<string[]>([]);
@@ -54,6 +67,17 @@ export default function App() {
   const [tagDraftByCase, setTagDraftByCase] = useState<Record<string, string>>({});
 
   const [newTagName, setNewTagName] = useState("");
+  const [reportOutputDir, setReportOutputDir] = useState("");
+  const [caseOutputDir, setCaseOutputDir] = useState("");
+  const [reportPathMessage, setReportPathMessage] = useState("");
+  const [casePathMessage, setCasePathMessage] = useState("");
+  const [importPath, setImportPath] = useState("");
+  const [exportPath, setExportPath] = useState("");
+  const [caseActionMessage, setCaseActionMessage] = useState("");
+  const [isInstallingDependencies, setIsInstallingDependencies] = useState(false);
+  const [dependencyMessage, setDependencyMessage] = useState("");
+  const [dependencyLogs, setDependencyLogs] = useState<string[]>([]);
+  const [dependencyStatus, setDependencyStatus] = useState<RuntimeDependencyStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -85,18 +109,29 @@ export default function App() {
 
   const loadTags = async () => {
     const result = await invoke<TagItem[]>("list_tags");
-    if (result.length > 0) {
-      setTags(result);
-      return;
-    }
-    setTags(SYSTEM_TAGS.map((name, index) => ({ id: index + 1, name, is_system: true })));
+    setTags(result);
+  };
+
+  const loadReportOutputDir = async () => {
+    const dir = await invoke<string>("get_report_output_dir");
+    setReportOutputDir(dir || "");
+  };
+
+  const loadDependencyStatus = async () => {
+    const result = await invoke<RuntimeDependencyStatus>("check_runtime_dependencies");
+    setDependencyStatus(result);
+  };
+
+  const loadCaseOutputDir = async () => {
+    const dir = await invoke<string>("get_case_output_dir");
+    setCaseOutputDir(dir || "");
   };
 
   const refreshData = async () => {
     setLoading(true);
     setError(null);
     try {
-      await Promise.all([loadCases(), loadTags()]);
+      await Promise.all([loadCases(), loadTags(), loadReportOutputDir(), loadCaseOutputDir(), loadDependencyStatus()]);
     } catch (err) {
       setError(`加载数据失败: ${err}`);
     } finally {
@@ -122,18 +157,25 @@ export default function App() {
     }
   }, [cases, currentCaseId, detailCaseId]);
 
+  useEffect(() => {
+    if (!detailCaseId) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      detailCardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 30);
+
+    return () => window.clearTimeout(timer);
+  }, [detailCaseId]);
+
   const tagNames = useMemo(() => {
     const names = tags.map((item) => item.name.trim().toLowerCase()).filter(Boolean);
     return Array.from(new Set(names));
   }, [tags]);
 
-  const systemTags = useMemo(
-    () => tags.filter((tag) => tag.is_system).map((tag) => tag.name),
-    [tags]
-  );
-
   const customTags = useMemo(
-    () => tags.filter((tag) => !tag.is_system).map((tag) => tag.name),
+    () => tags.map((tag) => tag.name),
     [tags]
   );
 
@@ -176,18 +218,26 @@ export default function App() {
     setDetailSteps([]);
     setDetailPlaywrightCode("");
 
-    try {
-      const [steps, playwrightCode] = await Promise.all([
-        invoke<ReplayStep[]>("get_case_replay_steps", { caseId }),
-        invoke<string | null>("get_case_playwright_code", { caseId }),
-      ]);
-      setDetailSteps(steps);
-      setDetailPlaywrightCode(playwrightCode || "");
-    } catch (err) {
-      setError(`加载用例详情失败: ${err}`);
-    } finally {
-      setDetailLoading(false);
+    const [stepsResult, codeResult] = await Promise.allSettled([
+      invoke<ReplayStep[]>("get_case_replay_steps", { caseId }),
+      invoke<string | null>("get_case_playwright_code", { caseId }),
+    ]);
+
+    if (stepsResult.status === "fulfilled") {
+      setDetailSteps(Array.isArray(stepsResult.value) ? stepsResult.value : []);
+    } else {
+      setDetailSteps([]);
+      setError(`加载用例步骤失败: ${stepsResult.reason}`);
     }
+
+    if (codeResult.status === "fulfilled") {
+      setDetailPlaywrightCode(codeResult.value || "");
+    } else {
+      setDetailPlaywrightCode("");
+      setError(`加载 Playwright 代码失败: ${codeResult.reason}`);
+    }
+
+    setDetailLoading(false);
   };
 
   const handleToggleCaseSelection = (caseId: string) => {
@@ -274,6 +324,170 @@ export default function App() {
     }
   };
 
+  const handleInstallDependencies = async () => {
+    if (isInstallingDependencies) {
+      return;
+    }
+
+    setIsInstallingDependencies(true);
+    setDependencyMessage("");
+    setDependencyLogs([]);
+    const isUpdating = dependencyStatus?.installed === true;
+    addGlobalLog("info", isUpdating ? "开始更新运行依赖（Playwright Chromium）" : "开始安装运行依赖（Playwright Chromium）", "设置");
+
+    try {
+      const command = isUpdating ? "update_runtime_dependencies" : "install_runtime_dependencies";
+      const result = await invoke<InstallDependenciesOutput>(command);
+      setDependencyMessage(result.message);
+      setDependencyLogs(result.logs);
+      addGlobalLog("success", result.message, "设置");
+      await loadDependencyStatus();
+    } catch (err) {
+      const message = `${isUpdating ? "依赖更新" : "依赖安装"}失败: ${err}`;
+      setDependencyMessage(message);
+      addGlobalLog("error", message, "设置");
+    } finally {
+      setIsInstallingDependencies(false);
+    }
+  };
+
+  const handleSaveReportOutputDir = async () => {
+    try {
+      await invoke("set_report_output_dir", { path: reportOutputDir });
+      setReportPathMessage("报告存储路径已保存");
+      addGlobalLog("success", `报告存储路径已更新: ${reportOutputDir || "(默认临时目录)"}`, "设置");
+    } catch (err) {
+      const message = `保存报告路径失败: ${err}`;
+      setReportPathMessage(message);
+      addGlobalLog("error", message, "设置");
+    }
+  };
+
+  const handleSaveCaseOutputDir = async () => {
+    try {
+      await invoke("set_case_output_dir", { path: caseOutputDir });
+      setCasePathMessage("用例存储路径已保存");
+      addGlobalLog("success", `用例存储路径已更新: ${caseOutputDir || "(未启用自动落盘)"}`, "设置");
+    } catch (err) {
+      const message = `保存用例路径失败: ${err}`;
+      setCasePathMessage(message);
+      addGlobalLog("error", message, "设置");
+    }
+  };
+
+  const handleDeleteCase = async (caseId: string) => {
+    if (!window.confirm(`确认删除用例 ${caseId} 吗？该操作不可恢复。`)) {
+      return;
+    }
+    try {
+      await invoke("delete_case", { caseId });
+      setCaseActionMessage(`已删除用例 ${caseId}`);
+      setSelectedCaseIds((prev) => prev.filter((id) => id !== caseId));
+      if (detailCaseId === caseId) {
+        setDetailCaseId(null);
+        setDetailSteps([]);
+        setDetailPlaywrightCode("");
+      }
+      await refreshData();
+    } catch (err) {
+      setCaseActionMessage(`删除失败: ${err}`);
+    }
+  };
+
+  const handleDeleteSelectedCases = async () => {
+    if (selectedCaseIds.length === 0) {
+      setCaseActionMessage("请先勾选要删除的用例");
+      return;
+    }
+    if (!window.confirm(`确认删除已选中的 ${selectedCaseIds.length} 条用例吗？该操作不可恢复。`)) {
+      return;
+    }
+
+    let success = 0;
+    for (const caseId of selectedCaseIds) {
+      try {
+        await invoke("delete_case", { caseId });
+        success += 1;
+      } catch (err) {
+        addGlobalLog("error", `删除用例 ${caseId} 失败: ${err}`, "用例");
+      }
+    }
+
+    setCaseActionMessage(`批量删除完成: ${success}/${selectedCaseIds.length}`);
+    setSelectedCaseIds([]);
+    await refreshData();
+  };
+
+  const handleExportCases = async () => {
+    if (selectedCaseIds.length === 0) {
+      setCaseActionMessage("请先勾选要导出的用例");
+      return;
+    }
+    if (!exportPath.trim()) {
+      setCaseActionMessage("请填写导出文件路径");
+      return;
+    }
+
+    try {
+      const result = await invoke<{ success: boolean; export_path: string; exported_count: number }>("export_cases", {
+        caseIds: selectedCaseIds,
+        exportPath,
+      });
+      setCaseActionMessage(`导出成功: ${result.exported_count} 条 -> ${result.export_path}`);
+    } catch (err) {
+      setCaseActionMessage(`导出失败: ${err}`);
+    }
+  };
+
+  const handlePickExportPath = async () => {
+    try {
+      const selected = await invoke<string | null>("pick_export_file_path");
+      if (selected) {
+        setExportPath(selected);
+      }
+    } catch (err) {
+      setCaseActionMessage(`选择导出路径失败: ${err}`);
+    }
+  };
+
+  const handlePickImportPath = async () => {
+    try {
+      const selected = await invoke<string | null>("pick_import_file_path");
+      if (selected) {
+        setImportPath(selected);
+      }
+    } catch (err) {
+      setCaseActionMessage(`选择导入文件失败: ${err}`);
+    }
+  };
+
+  const handleImportCases = async () => {
+    if (!importPath.trim()) {
+      setCaseActionMessage("请填写导入文件路径");
+      return;
+    }
+
+    try {
+      const preview = await invoke<{ case_count: number; total_versions: number; case_ids: string[] }>("preview_import_cases", {
+        importPath,
+      });
+      const shouldImport = window.confirm(
+        `检测到 ${preview.case_count} 条用例、${preview.total_versions} 个版本，确认导入吗？`
+      );
+      if (!shouldImport) {
+        return;
+      }
+
+      const result = await invoke<{ success: boolean; imported_count: number }>("import_cases", {
+        importPath,
+      });
+      setCaseActionMessage(`导入成功: ${result.imported_count} 条`);
+      await refreshData();
+    } catch (err) {
+      setCaseActionMessage(`导入失败: ${err}`);
+    }
+  };
+
   return (
     <div className="app-container">
       <header className="app-header">
@@ -320,7 +534,7 @@ export default function App() {
               </div>
               <div className="glass-card">
                 <RecorderPanel
-                  availableTags={tagNames.length > 0 ? tagNames : SYSTEM_TAGS}
+                  availableTags={tagNames}
                   onCaseCreated={async (caseData) => {
                     await refreshData();
                     await handleOpenCaseDetail(caseData.caseId);
@@ -367,6 +581,7 @@ export default function App() {
                   <div className="manager-actions">
                     <button className="glass-button" onClick={handleSelectFilteredCases}>全选筛选结果</button>
                     <button className="glass-button" onClick={handleClearSelection}>清空选择</button>
+                    <button className="glass-button danger" onClick={handleDeleteSelectedCases}>删除选中</button>
                     <button className="glass-button primary" onClick={() => setActiveTab("replay")}>批量回放</button>
                   </div>
                 </div>
@@ -386,6 +601,30 @@ export default function App() {
                 <div className="selection-summary">
                   已选择 {selectedCaseIds.length} 条用例，支持手动勾选 + 筛选后全选。
                 </div>
+
+                <div className="io-row">
+                  <input
+                    className="glass-input"
+                    placeholder="导出路径，例如：/Users/cherish/Documents/rice/cases-export.json"
+                    value={exportPath}
+                    onChange={(e) => setExportPath(e.target.value)}
+                  />
+                  <button className="glass-button" onClick={handlePickExportPath}>选择文件</button>
+                  <button className="glass-button" onClick={handleExportCases}>导出选中</button>
+                </div>
+
+                <div className="io-row">
+                  <input
+                    className="glass-input"
+                    placeholder="导入路径，例如：/Users/cherish/Documents/rice/cases-export.json"
+                    value={importPath}
+                    onChange={(e) => setImportPath(e.target.value)}
+                  />
+                  <button className="glass-button" onClick={handlePickImportPath}>选择文件</button>
+                  <button className="glass-button" onClick={handleImportCases}>手动导入</button>
+                </div>
+
+                {caseActionMessage && <p className="muted-text">{caseActionMessage}</p>}
 
                 {loading ? (
                   <div className="empty-state small"><p>正在加载用例...</p></div>
@@ -407,6 +646,7 @@ export default function App() {
                           <div className="case-actions">
                             <button className="glass-button" onClick={() => setCurrentCaseId(item.caseId)}>设为当前回放</button>
                             <button className="glass-button" onClick={() => handleOpenCaseDetail(item.caseId)}>查看详情</button>
+                            <button className="glass-button danger" onClick={() => handleDeleteCase(item.caseId)}>删除</button>
                           </div>
                         </div>
 
@@ -454,7 +694,7 @@ export default function App() {
               </div>
 
               {detailCase && (
-                <div className="glass-card detail-card animate-fade-in">
+                <div ref={detailCardRef} className="glass-card detail-card animate-fade-in">
                   <div className="case-header">
                     <h3>用例详情</h3>
                     <span className="chip primary">{detailCase.caseId}</span>
@@ -532,10 +772,82 @@ export default function App() {
             <section className="animate-fade-in">
               <div className="section-header">
                 <h2>设置</h2>
-                <p className="section-description">管理预置标签与自定义标签</p>
+                <p className="section-description">依赖安装、存储路径与标签管理</p>
               </div>
 
-              <div className="glass-card settings-card">
+              <div className="settings-grid">
+                <div className="glass-card settings-card">
+                <div className="settings-block">
+                  <h3>依赖安装工具</h3>
+                  <p className="muted-text">
+                    {dependencyStatus?.message || "首次打开会自动检测运行依赖，未安装时建议先安装。"}
+                  </p>
+                  {dependencyStatus && (
+                    <p className="muted-text">
+                      Node: {dependencyStatus.node_version || "未检测到"} | Playwright: {dependencyStatus.playwright_version || "未安装"}
+                    </p>
+                  )}
+                  <div className="settings-row">
+                    <button
+                      className="glass-button primary"
+                      onClick={handleInstallDependencies}
+                      disabled={isInstallingDependencies}
+                    >
+                      {isInstallingDependencies
+                        ? dependencyStatus?.installed
+                          ? "更新中..."
+                          : "安装中..."
+                        : dependencyStatus?.installed
+                          ? "更新依赖"
+                          : "安装依赖"}
+                    </button>
+                  </div>
+                  {dependencyMessage && (
+                    <p className={`install-status ${dependencyMessage.includes("失败") ? "error" : "success"}`}>
+                      {dependencyMessage}
+                    </p>
+                  )}
+                  {dependencyLogs.length > 0 && (
+                    <pre className="dependency-log">{dependencyLogs.join("\n")}</pre>
+                  )}
+                </div>
+                </div>
+
+                <div className="glass-card settings-card">
+                <div className="settings-block">
+                  <h3>存储路径</h3>
+                  <p className="muted-text">支持报告存储路径与用例存储路径（录制保存后按天落盘）。</p>
+                  <div className="settings-row">
+                    <input
+                      className="glass-input"
+                      placeholder="报告路径，例如：/Users/cherish/Documents/reports"
+                      value={reportOutputDir}
+                      onChange={(e) => {
+                        setReportOutputDir(e.target.value);
+                        setReportPathMessage("");
+                      }}
+                    />
+                    <button className="glass-button primary" onClick={handleSaveReportOutputDir}>保存报告路径</button>
+                  </div>
+                  {reportPathMessage && <p className="muted-text">{reportPathMessage}</p>}
+
+                  <div className="settings-row">
+                    <input
+                      className="glass-input"
+                      placeholder="用例路径，例如：/Users/cherish/Documents/rice/cases"
+                      value={caseOutputDir}
+                      onChange={(e) => {
+                        setCaseOutputDir(e.target.value);
+                        setCasePathMessage("");
+                      }}
+                    />
+                    <button className="glass-button primary" onClick={handleSaveCaseOutputDir}>保存用例路径</button>
+                  </div>
+                  {casePathMessage && <p className="muted-text">{casePathMessage}</p>}
+                </div>
+                </div>
+
+                <div className="glass-card settings-card">
                 <div className="settings-block">
                   <h3>新增自定义标签</h3>
                   <div className="settings-row">
@@ -556,18 +868,9 @@ export default function App() {
                 </div>
 
                 <div className="settings-block">
-                  <h3>预置标签</h3>
-                  <div className="tag-filter-row">
-                    {systemTags.map((tag) => (
-                      <span key={tag} className="chip readonly-chip">#{tag}</span>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="settings-block">
-                  <h3>自定义标签</h3>
+                  <h3>标签列表</h3>
                   {customTags.length === 0 ? (
-                    <p className="muted-text">暂无自定义标签</p>
+                    <p className="muted-text">暂无标签</p>
                   ) : (
                     <ul className="settings-tag-list">
                       {customTags.map((tag) => (
@@ -579,6 +882,7 @@ export default function App() {
                     </ul>
                   )}
                 </div>
+              </div>
               </div>
             </section>
           )}
@@ -718,6 +1022,13 @@ export default function App() {
           margin-top: 12px;
           font-size: 13px;
           color: var(--text-secondary);
+        }
+
+        .io-row {
+          margin-top: 10px;
+          display: grid;
+          grid-template-columns: 1fr auto auto;
+          gap: 8px;
         }
 
         .case-list {
@@ -876,6 +1187,11 @@ export default function App() {
           max-height: 360px;
         }
 
+        .settings-grid {
+          display: grid;
+          gap: 14px;
+        }
+
         .settings-card {
           padding: 20px;
           display: flex;
@@ -914,13 +1230,34 @@ export default function App() {
           background: var(--bg-tertiary);
         }
 
-        .readonly-chip {
-          opacity: 0.8;
-        }
-
         .muted-text {
           color: var(--text-secondary);
           font-size: 13px;
+        }
+
+        .install-status {
+          font-size: 13px;
+          font-weight: 500;
+        }
+
+        .install-status.success {
+          color: var(--success);
+        }
+
+        .install-status.error {
+          color: var(--error);
+        }
+
+        .dependency-log {
+          background: #151515;
+          color: #f3f3f3;
+          border-radius: 8px;
+          padding: 12px;
+          font-size: 12px;
+          line-height: 1.5;
+          overflow: auto;
+          max-height: 220px;
+          margin: 0;
         }
 
         .error-banner {
@@ -952,6 +1289,10 @@ export default function App() {
 
           .manager-actions {
             flex-wrap: wrap;
+          }
+
+          .io-row {
+            grid-template-columns: 1fr;
           }
 
           .case-main-row {

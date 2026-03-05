@@ -1,5 +1,6 @@
 pub mod cases;
 pub mod runs;
+pub mod tools;
 
 #[cfg(test)]
 mod tests {

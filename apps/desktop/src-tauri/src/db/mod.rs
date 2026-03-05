@@ -17,6 +17,8 @@ impl Repository {
         let schema = include_str!("schema.sql");
         self.conn.execute_batch(schema)?;
         self.ensure_case_versions_playwright_column()?;
+        // migrate legacy seeded tags to user-managed tags
+        self.conn.execute("UPDATE tags SET is_system = 0 WHERE is_system = 1", [])?;
         Ok(())
     }
 
@@ -50,12 +52,29 @@ impl Repository {
         Ok(())
     }
 
+    pub fn upsert_case(&self, id: &str, url: &str, goal: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO cases(id, start_url, goal) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               start_url = excluded.start_url,
+               goal = excluded.goal,
+               updated_at = datetime('now')",
+            (id, url, goal),
+        )?;
+        Ok(())
+    }
+
     pub fn touch_case(&self, case_id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE cases SET updated_at = datetime('now') WHERE id = ?1",
             (case_id,),
         )?;
         Ok(())
+    }
+
+    pub fn delete_case(&self, case_id: &str) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM cases WHERE id = ?1", (case_id,))
     }
 
     pub fn get_case(&self, id: &str) -> Result<Option<CaseRow>> {
@@ -157,6 +176,25 @@ impl Repository {
         )
     }
 
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                (key,),
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_settings(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )?;
+        Ok(())
+    }
+
     pub fn insert_case_version(
         &self,
         case_id: &str,
@@ -169,6 +207,36 @@ impl Repository {
             (case_id, version, step_graph_json, playwright_code.unwrap_or("")),
         )?;
         Ok(())
+    }
+
+    pub fn list_case_versions(&self, case_id: &str) -> Result<Vec<CaseVersionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT version, step_graph_json, playwright_code, created_at
+             FROM case_versions
+             WHERE case_id = ?1
+             ORDER BY version ASC",
+        )?;
+
+        let rows = stmt.query_map((case_id,), |row| {
+            Ok(CaseVersionRow {
+                version: row.get(0)?,
+                step_graph_json: row.get(1)?,
+                playwright_code: row.get::<_, Option<String>>(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+
+        rows.collect()
+    }
+
+    pub fn get_case_version_created_at(&self, case_id: &str, version: i64) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT created_at FROM case_versions WHERE case_id = ?1 AND version = ?2",
+                (case_id, version),
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     pub fn get_latest_case_version(&self, case_id: &str) -> Result<i64> {
@@ -321,6 +389,13 @@ pub struct TagRow {
     pub is_system: bool,
 }
 
+pub struct CaseVersionRow {
+    pub version: i64,
+    pub step_graph_json: String,
+    pub playwright_code: Option<String>,
+    pub created_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,7 +433,7 @@ mod tests {
         assert!(cases[0].tags.contains(&"critical-path".to_string()));
 
         let tags = repo.list_tags().unwrap();
-        assert!(tags.iter().any(|t| t.name == "smoke" && t.is_system));
+        assert!(tags.iter().any(|t| t.name == "smoke" && !t.is_system));
         assert!(tags.iter().any(|t| t.name == "critical-path" && !t.is_system));
     }
 }

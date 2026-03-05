@@ -13,8 +13,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@playwright/test": "^1.42.0",
-    "playwright": "^1.42.0",
+    "@playwright/test": "^1.58.2",
+    "playwright": "^1.58.2",
     "zod": "^3.22.4"
   },
   "devDependencies": {

@@ -28,6 +28,17 @@ const RECORDER_SCRIPT = `
   if (window.__riceRecorderInstalled) return;
   window.__riceRecorderInstalled = true;
 
+  function isElementNode(node) {
+    return !!node && node.nodeType === Node.ELEMENT_NODE;
+  }
+
+  function pickActionElement(target) {
+    if (!isElementNode(target)) return null;
+    const el = target;
+    const interactive = el.closest("input, textarea, button, a, select, [role='button'], [contenteditable='true']");
+    return interactive || el;
+  }
+
   function escapeCss(value) {
     if (window.CSS && typeof window.CSS.escape === "function") {
       return window.CSS.escape(value);
@@ -132,35 +143,52 @@ const RECORDER_SCRIPT = `
   }
 
   document.addEventListener("click", function(e) {
+    if (!e.isTrusted) return;
     const now = Date.now();
     if (now - lastClickTime < 100) return;
     lastClickTime = now;
-    const selector = getSelector(e.target);
+    const actionEl = pickActionElement(e.target);
+    if (!actionEl) return;
+    const selector = getSelector(actionEl);
     sendAction("click", selector, null);
   }, true);
 
   let activeInput = null;
   let initialValue = "";
+  let inputChangedByUser = false;
 
   document.addEventListener("focus", function(e) {
+    if (!e.isTrusted) return;
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") {
       activeInput = e.target;
       initialValue = e.target.value || "";
+      inputChangedByUser = false;
+    }
+  }, true);
+
+  document.addEventListener("input", function(e) {
+    if (!e.isTrusted) return;
+    if (activeInput && activeInput === e.target) {
+      inputChangedByUser = true;
     }
   }, true);
 
   document.addEventListener("blur", function(e) {
+    if (!e.isTrusted) return;
     if ((e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") && activeInput === e.target) {
       const currentValue = e.target.value || "";
-      if (currentValue !== initialValue && currentValue.length > 0) {
+      if (inputChangedByUser && currentValue !== initialValue) {
         const selector = getSelector(e.target);
         sendAction("type", selector, currentValue);
       }
       activeInput = null;
+      inputChangedByUser = false;
     }
   }, true);
 
   document.addEventListener("keydown", function(e) {
+    if (!e.isTrusted) return;
+    if (e.isComposing || e.repeat) return;
     if (e.key === "Enter" && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) {
       const selector = getSelector(e.target);
       sendAction("press_enter", selector, null);

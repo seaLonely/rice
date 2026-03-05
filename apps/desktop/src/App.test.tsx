@@ -59,6 +59,62 @@ vi.mock("@tauri-apps/api/core", () => ({
       return "import { test } from '@playwright/test';";
     }
 
+    if (command === "get_report_output_dir") {
+      return "";
+    }
+
+    if (command === "set_report_output_dir") {
+      return null;
+    }
+
+    if (command === "get_case_output_dir") {
+      return "";
+    }
+
+    if (command === "set_case_output_dir") {
+      return null;
+    }
+
+    if (command === "check_runtime_dependencies") {
+      return {
+        installed: true,
+        message: "运行依赖已安装，可直接录制/回放。",
+        runtime_dir: "/Users/cherish/.rice/runtime",
+        node_version: "v20.20.0",
+        playwright_version: "Version 1.58.2",
+      };
+    }
+
+    if (command === "update_runtime_dependencies") {
+      return { success: true, message: "依赖更新完成", logs: [] };
+    }
+
+    if (command === "delete_case") {
+      const caseId = args?.caseId;
+      mockCases = mockCases.filter((item) => item.case_id !== caseId);
+      return null;
+    }
+
+    if (command === "export_cases") {
+      return { success: true, export_path: args?.exportPath || "/tmp/cases.json", exported_count: 1 };
+    }
+
+    if (command === "import_cases") {
+      return { success: true, imported_count: 0, imported_case_ids: [] };
+    }
+
+    if (command === "preview_import_cases") {
+      return { case_count: 1, total_versions: 1, case_ids: ["case_1"] };
+    }
+
+    if (command === "pick_import_file_path") {
+      return null;
+    }
+
+    if (command === "pick_export_file_path") {
+      return null;
+    }
+
     return { success: true, message: "ok" };
   }),
 }));
@@ -82,11 +138,11 @@ beforeEach(() => {
   ];
 
   mockTags = [
-    { id: 1, name: "smoke", is_system: true },
-    { id: 2, name: "regression", is_system: true },
-    { id: 3, name: "login", is_system: true },
-    { id: 4, name: "payment", is_system: true },
-    { id: 5, name: "search", is_system: true },
+    { id: 1, name: "smoke", is_system: false },
+    { id: 2, name: "regression", is_system: false },
+    { id: 3, name: "login", is_system: false },
+    { id: 4, name: "payment", is_system: false },
+    { id: 5, name: "search", is_system: false },
   ];
 });
 

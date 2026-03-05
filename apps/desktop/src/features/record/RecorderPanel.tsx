@@ -32,6 +32,13 @@ export interface RecorderPanelProps {
   onCaseCreated?: (caseData: { caseId: string; url: string; goal: string; steps: RecordedStep[]; tags: string[] }) => void;
 }
 
+const URL_OPTIONS = [
+  { key: "test", label: "test: m-test.f6car.org", value: "https://m-test.f6car.org" },
+  { key: "sst", label: "sst: m-sst.f6car.org", value: "https://m-sst.f6car.org" },
+  { key: "pre", label: "pre: m-pre.f6car.com", value: "https://m-pre.f6car.com" },
+  { key: "prod", label: "prod: m.f6car.com", value: "https://m.f6car.com" },
+];
+
 function buildStepGraph(caseId: string, url: string, goal: string, steps: RecordedStep[]) {
   return {
     case_id: caseId,
@@ -89,10 +96,74 @@ function buildPlaywrightCode(url: string, goal: string, steps: RecordedStep[]) {
   return lines.join("\n");
 }
 
+function parseStepsFromPlaywrightCode(code: string): RecordedStep[] {
+  const steps: RecordedStep[] = [];
+  const lines = code.split("\n").map((line) => line.trim());
+  let index = 0;
+
+  const makeNodeId = () => `code_step_${Date.now()}_${index++}`;
+
+  for (const line of lines) {
+    let match = line.match(/^await page\.goto\('([^']*)'/);
+    if (match) {
+      steps.push({
+        node_id: makeNodeId(),
+        action: "navigate",
+        selector: match[1],
+        target: match[1],
+      });
+      continue;
+    }
+
+    match = line.match(/^await page\.click\('([^']*)'\)/);
+    if (match) {
+      steps.push({
+        node_id: makeNodeId(),
+        action: "click",
+        selector: match[1],
+        target: match[1],
+      });
+      continue;
+    }
+
+    match = line.match(/^await page\.fill\('([^']*)',\s*'((?:\\'|[^'])*)'\)/);
+    if (match) {
+      steps.push({
+        node_id: makeNodeId(),
+        action: "type",
+        selector: match[1],
+        target: match[1],
+        input: match[2].replace(/\\'/g, "'"),
+      });
+      continue;
+    }
+
+    match = line.match(/^await page\.focus\('([^']*)'\)/);
+    if (match) {
+      steps.push({
+        node_id: makeNodeId(),
+        action: "focus",
+        selector: match[1],
+        target: match[1],
+      });
+      continue;
+    }
+
+    if (line === "await page.keyboard.press('Enter');") {
+      steps.push({
+        node_id: makeNodeId(),
+        action: "press_enter",
+      });
+    }
+  }
+
+  return steps;
+}
+
 export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPanelProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [steps, setSteps] = useState<RecordedStep[]>([]);
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(URL_OPTIONS[3].value);
   const [goal, setGoal] = useState("");
   const [caseId, setCaseId] = useState<string | null>(null);
   const [draft, setDraft] = useState<RecordingDraft | null>(null);
@@ -147,12 +218,21 @@ export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPan
       await invoke("stop_runner");
       addLog("录制已停止", "info");
 
-      const backendSteps = await invoke<RecordedStep[]>("get_recorded_steps").catch(() => []);
+      const [backendSteps, backendPlaywrightCode] = await Promise.all([
+        invoke<RecordedStep[]>("get_recorded_steps").catch(() => []),
+        invoke<string | null>("get_recorded_playwright_code").catch(() => null),
+      ]);
+
       // Prefer backend cache when it contains more complete steps than frontend event stream.
-      const finalSteps =
+      let finalSteps =
         backendSteps.length >= steps.length && backendSteps.length > 0 ? backendSteps : steps;
 
-      if (finalSteps.length === 0 || !caseId) {
+      const normalizedCode = (backendPlaywrightCode || "").trim();
+      if (finalSteps.length === 0 && normalizedCode) {
+        finalSteps = parseStepsFromPlaywrightCode(normalizedCode);
+      }
+
+      if ((finalSteps.length === 0 && !normalizedCode) || !caseId) {
         addLog("本次录制没有捕获到步骤", "error");
         setCaseId(null);
         return;
@@ -163,7 +243,7 @@ export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPan
       }
 
       const stepGraph = buildStepGraph(caseId, url, goal, finalSteps);
-      const playwrightCode = buildPlaywrightCode(url, goal, finalSteps);
+      const playwrightCode = normalizedCode || buildPlaywrightCode(url, goal, finalSteps);
       setDraft({
         caseId,
         url,
@@ -267,7 +347,6 @@ export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPan
       ...draft,
       goal: name,
       stepGraph: buildStepGraph(draft.caseId, draft.url, name, draft.steps),
-      playwrightCode: buildPlaywrightCode(draft.url, name, draft.steps),
     });
   };
 
@@ -289,7 +368,7 @@ export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPan
           startUrl: draft.url,
           goal: normalizedGoal,
           stepsJson: JSON.stringify(draft.stepGraph),
-          playwrightCode: buildPlaywrightCode(draft.url, normalizedGoal, draft.steps),
+          playwrightCode: draft.playwrightCode,
           tags: draft.tags,
         },
       });
@@ -324,15 +403,21 @@ export function RecorderPanel({ availableTags = [], onCaseCreated }: RecorderPan
       {!isRecording && !draft && steps.length === 0 && (
         <div className="recorder-form">
           <div className="form-group">
-            <label htmlFor="record-url" className="form-label">目标 URL</label>
+            <label htmlFor="record-url" className="form-label">目标 URL 环境</label>
             <input
               id="record-url"
               type="url"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://example.com"
+              list="record-url-options"
               className="glass-input"
+              placeholder="https://m.f6car.com"
             />
+            <datalist id="record-url-options">
+              {URL_OPTIONS.map((item) => (
+                <option key={item.key} value={item.value} label={item.label} />
+              ))}
+            </datalist>
           </div>
 
           <div className="form-group">

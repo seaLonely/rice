@@ -73,13 +73,11 @@ CREATE TABLE IF NOT EXISTS run_batches (
     completed_at TEXT
 );
 
--- Seed system tags (idempotent)
-INSERT OR IGNORE INTO tags(name, is_system) VALUES
-('smoke', 1),
-('regression', 1),
-('login', 1),
-('payment', 1),
-('search', 1);
+-- App settings
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 -- Indexes for common queries
 CREATE INDEX IF NOT EXISTS idx_runs_case_id ON runs(case_id);

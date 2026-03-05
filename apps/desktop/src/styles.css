@@ -136,6 +136,17 @@ body {
   background: #558B2F;
 }
 
+.glass-button.danger {
+  background: #c62828;
+  border-color: #c62828;
+  color: #fff;
+}
+
+.glass-button.danger:hover {
+  background: #b71c1c;
+  border-color: #b71c1c;
+}
+
 .glass-button:disabled {
   opacity: 0.6;
   cursor: not-allowed;

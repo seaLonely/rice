@@ -7,8 +7,8 @@ test("submits url and goal", async () => {
   render(<NewCaseForm onSubmit={onSubmit} />);
 
   await userEvent.type(screen.getByLabelText("URL"), "https://m.f6car.com/");
-  await userEvent.type(screen.getByLabelText("Goal"), "login and open dashboard");
-  await userEvent.click(screen.getByRole("button", { name: "Create Case" }));
+  await userEvent.type(screen.getByLabelText("测试目标"), "login and open dashboard");
+  await userEvent.click(screen.getByRole("button", { name: "创建用例" }));
 
   expect(onSubmit).toHaveBeenCalledWith({
     url: "https://m.f6car.com/",

@@ -89,10 +89,10 @@ importers:
   packages/runner:
     dependencies:
       '@playwright/test':
-        specifier: ^1.42.0
+        specifier: ^1.58.2
         version: 1.58.2
       playwright:
-        specifier: ^1.42.0
+        specifier: ^1.58.2
         version: 1.58.2
       zod:
         specifier: ^3.22.4

@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { addLog as globalAddLog } from "../console/ConsolePanel";
 
 export interface ReplayCaseInput {
@@ -12,7 +11,7 @@ export interface ReplayCaseInput {
 export interface ReplayLog {
   timestamp: string;
   message: string;
-  type: "info" | "success" | "error" | "ai";
+  type: "info" | "success" | "error";
 }
 
 export interface ReplayPanelProps {
@@ -25,24 +24,12 @@ interface ReplayResultItem {
   reason: string;
 }
 
-interface ReplayStep {
-  node_id: string;
-  action: string;
-  selector?: string;
-  input?: string;
-  next: string[];
-}
-
 export function ReplayPanel({ cases }: ReplayPanelProps) {
   const [isRunning, setIsRunning] = useState(false);
   const [logs, setLogs] = useState<ReplayLog[]>([]);
   const [results, setResults] = useState<ReplayResultItem[]>([]);
   const [currentIndex, setCurrentIndex] = useState<number>(0);
-
-  const completionResolverRef = useRef<((payload: { errors: number }) => void) | null>(null);
-  const currentCaseHasErrorRef = useRef(false);
-  const currentCaseVerdictRef = useRef<"pass" | "fail" | null>(null);
-  const stopRequestedRef = useRef(false);
+  const [reportPath, setReportPath] = useState<string | null>(null);
 
   const addLog = (message: string, type: ReplayLog["type"] = "info") => {
     const newLog = { timestamp: new Date().toLocaleTimeString(), message, type };
@@ -58,208 +45,56 @@ export function ReplayPanel({ cases }: ReplayPanelProps) {
     return { total, passed, failed, skipped };
   }, [results]);
 
-  useEffect(() => {
-    let unlistenStep: UnlistenFn;
-    let unlistenLog: UnlistenFn;
-    let unlistenVerdict: UnlistenFn;
-    let unlistenComplete: UnlistenFn;
-
-    const setupListeners = async () => {
-      unlistenStep = await listen<any>("replay-step", (event) => {
-        const data = event.payload;
-        const msgType = data.type;
-        const stepIndex = data.stepIndex;
-        const action = data.action;
-
-        if (msgType === "step_executing") {
-          addLog(`步骤 ${stepIndex}: 执行 ${action}...`, "info");
-        } else if (msgType === "step_success") {
-          addLog(`步骤 ${stepIndex}: ${action} 成功`, "success");
-        } else if (msgType === "step_error") {
-          currentCaseHasErrorRef.current = true;
-          addLog(`步骤 ${stepIndex}: ${action} 失败 - ${data.error}`, "error");
-        }
-      });
-
-      unlistenLog = await listen<{ level?: string; message?: string }>("replay-log", (event) => {
-        const { level, message } = event.payload;
-        if (message) {
-          const type = level === "error" ? "error" : "info";
-          addLog(message, type);
-        }
-      });
-
-      unlistenVerdict = await listen<{ verdict: "pass" | "fail"; reason: string; confidence: number }>(
-        "replay-verdict",
-        (event) => {
-          const verdict = event.payload;
-          currentCaseVerdictRef.current = verdict.verdict;
-          addLog(
-            `AI 判断: ${verdict.verdict.toUpperCase()} (置信度 ${(verdict.confidence * 100).toFixed(0)}%) - ${verdict.reason}`,
-            "ai"
-          );
-        }
-      );
-
-      unlistenComplete = await listen<{ errors: number }>("replay-complete", (event) => {
-        const resolver = completionResolverRef.current;
-        if (resolver) {
-          resolver({ errors: event.payload.errors || 0 });
-          completionResolverRef.current = null;
-        }
-      });
-    };
-
-    setupListeners();
-
-    return () => {
-      unlistenStep?.();
-      unlistenLog?.();
-      unlistenVerdict?.();
-      unlistenComplete?.();
-    };
-  }, []);
-
-  const waitForCurrentReplayComplete = () =>
-    new Promise<{ errors: number }>((resolve) => {
-      completionResolverRef.current = resolve;
-      setTimeout(() => {
-        if (completionResolverRef.current) {
-          completionResolverRef.current({ errors: 1 });
-          completionResolverRef.current = null;
-        }
-      }, 120000);
-    });
-
   const runBatchReplay = async () => {
     if (cases.length === 0) {
       addLog("请先在用例页面中选择至少一个用例", "error");
       return;
     }
 
-    stopRequestedRef.current = false;
     setIsRunning(true);
+    setCurrentIndex(0);
+    setReportPath(null);
     setLogs([]);
     setResults([]);
-
-    const nextResults: ReplayResultItem[] = [];
-
-    for (let index = 0; index < cases.length; index++) {
-      if (stopRequestedRef.current) {
-        break;
-      }
-
-      const testCase = cases[index];
-      setCurrentIndex(index + 1);
-      addLog(`开始回放 [${index + 1}/${cases.length}] ${testCase.caseId}`, "info");
-
-      let replaySteps: ReplayStep[] = [];
-      try {
-        replaySteps = await invoke<ReplayStep[]>("get_case_replay_steps", { caseId: testCase.caseId });
-      } catch (error) {
-        nextResults.push({
-          caseId: testCase.caseId,
-          status: "fail",
-          reason: `读取用例步骤失败: ${error}`,
-        });
-        addLog(`读取 ${testCase.caseId} 的步骤失败: ${error}`, "error");
-        continue;
-      }
-
-      if (replaySteps.length === 0) {
-        nextResults.push({
-          caseId: testCase.caseId,
-          status: "fail",
-          reason: "未找到可回放步骤",
-        });
-        addLog(`${testCase.caseId} 未找到可回放步骤`, "error");
-        continue;
-      }
-
-      currentCaseHasErrorRef.current = false;
-      currentCaseVerdictRef.current = null;
-
-      const completePromise = waitForCurrentReplayComplete();
-
-      try {
-        const result = await invoke<{ success: boolean; message: string }>("start_replay", {
-          caseId: testCase.caseId,
-          stepsJson: JSON.stringify(replaySteps),
-          goal: testCase.goal,
-        });
-
-        if (!result.success) {
-          nextResults.push({
-            caseId: testCase.caseId,
-            status: "fail",
-            reason: result.message || "回放启动失败",
-          });
-          addLog(`${testCase.caseId} 启动失败: ${result.message}`, "error");
-          completionResolverRef.current = null;
-          continue;
-        }
-      } catch (error) {
-        nextResults.push({
-          caseId: testCase.caseId,
-          status: "fail",
-          reason: `回放启动异常: ${error}`,
-        });
-        addLog(`${testCase.caseId} 回放启动异常: ${error}`, "error");
-        completionResolverRef.current = null;
-        continue;
-      }
-
-      const completion = await completePromise;
-      const hasError =
-        completion.errors > 0 ||
-        currentCaseHasErrorRef.current ||
-        currentCaseVerdictRef.current === "fail";
-
-      if (hasError) {
-        nextResults.push({
-          caseId: testCase.caseId,
-          status: "fail",
-          reason: completion.errors > 0 ? `执行错误 ${completion.errors} 条` : "AI 判断未达成目标",
-        });
-      } else {
-        nextResults.push({
-          caseId: testCase.caseId,
-          status: "pass",
-          reason: "执行成功",
-        });
-      }
-
-      setResults([...nextResults]);
-    }
-
-    if (stopRequestedRef.current) {
-      const executedIds = new Set(nextResults.map((item) => item.caseId));
-      for (const testCase of cases) {
-        if (!executedIds.has(testCase.caseId)) {
-          nextResults.push({
-            caseId: testCase.caseId,
-            status: "skipped",
-            reason: "用户中止批量回放",
-          });
-        }
-      }
-    }
-
-    setResults(nextResults);
-    setIsRunning(false);
-    addLog(
-      `批量回放完成: 共 ${nextResults.length} 条，成功 ${nextResults.filter((r) => r.status === "pass").length}，失败 ${nextResults.filter((r) => r.status === "fail").length}`,
-      "success"
-    );
-  };
-
-  const handleStop = async () => {
-    stopRequestedRef.current = true;
     try {
-      await invoke("stop_runner");
-      addLog("收到停止指令，当前用例结束后将终止批量回放", "info");
+      addLog(`开始执行 ${cases.length} 条用例（Playwright 无头模式）`, "info");
+      setCurrentIndex(1);
+      const output = await invoke<{
+        success: boolean;
+        message: string;
+        report_path: string | null;
+        logs: string[];
+        case_results: Array<{ case_id: string; status: string; reason: string }>;
+      }>("generate_playwright_report", { caseIds: cases.map((item) => item.caseId) });
+
+      output.logs.forEach((line) => {
+        const cleanLine = line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim();
+        if (!cleanLine) return;
+        const lowered = cleanLine.toLowerCase();
+        if (lowered.includes("error") || lowered.includes("failed") || lowered.includes("fail")) {
+          addLog(cleanLine, "error");
+        } else {
+          addLog(cleanLine, "info");
+        }
+      });
+
+      const mappedResults: ReplayResultItem[] = output.case_results.map((item) => ({
+        caseId: item.case_id,
+        status: item.status === "pass" ? "pass" : item.status === "skipped" ? "skipped" : "fail",
+        reason: item.reason,
+      }));
+
+      setResults(mappedResults);
+      setCurrentIndex(cases.length);
+      setReportPath(output.report_path || null);
+      addLog(output.message, output.success ? "success" : "error");
+      if (output.report_path) {
+        addLog(`报告路径: ${output.report_path}`, "success");
+      }
     } catch (error) {
-      addLog(`停止失败: ${error}`, "error");
+      addLog(`回放执行失败: ${error}`, "error");
+    } finally {
+      setIsRunning(false);
     }
   };
 
@@ -303,10 +138,17 @@ export function ReplayPanel({ cases }: ReplayPanelProps) {
       </div>
 
       <div className="replay-actions">
-        <button className={`glass-button ${isRunning ? "danger" : "primary"}`} onClick={isRunning ? handleStop : runBatchReplay}>
-          {isRunning ? "停止批量回放" : "开始批量回放"}
+        <button className="glass-button primary" disabled={isRunning} onClick={runBatchReplay}>
+          {isRunning ? "执行中..." : "开始批量回放"}
         </button>
       </div>
+
+      {reportPath && (
+        <div className="summary-panel">
+          <h4>测试报告</h4>
+          <p className="report-path">{reportPath}</p>
+        </div>
+      )}
 
       {results.length > 0 && (
         <div className="summary-panel">

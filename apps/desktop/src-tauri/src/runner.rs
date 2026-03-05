@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,6 +11,7 @@ use tokio::process::Command;
 
 static RECORDING_PROCESS_ID: AtomicU32 = AtomicU32::new(0);
 static RECORDED_STEPS: LazyLock<Mutex<Vec<RecordedStep>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static RECORDED_CODE_FILE: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
 fn debug_log(message: &str) {
     if let Ok(mut file) = OpenOptions::new()
@@ -38,6 +40,43 @@ fn parse_node_major(version_output: &str) -> Option<u32> {
     let trimmed = version_output.trim();
     let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
     normalized.split('.').next()?.parse::<u32>().ok()
+}
+
+fn get_runtime_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".rice").join("runtime")
+}
+
+fn ensure_runtime_workspace() -> Result<PathBuf, String> {
+    let runtime_dir = get_runtime_dir();
+    std::fs::create_dir_all(&runtime_dir)
+        .map_err(|e| format!("创建运行时目录失败: {}", e))?;
+
+    let package_json = runtime_dir.join("package.json");
+    if !package_json.exists() {
+        let content = r#"{
+  "name": "rice-runtime",
+  "private": true,
+  "version": "0.0.1",
+  "description": "runtime dependencies for rice"
+}"#;
+        std::fs::write(&package_json, content)
+            .map_err(|e| format!("初始化运行时 package.json 失败: {}", e))?;
+    }
+
+    Ok(runtime_dir)
+}
+
+fn ensure_playwright_installed(runtime_dir: &Path) -> Result<(), String> {
+    let playwright_dir = runtime_dir.join("node_modules").join("playwright");
+    let pw_test_dir = runtime_dir
+        .join("node_modules")
+        .join("@playwright")
+        .join("test");
+    if !playwright_dir.exists() || !pw_test_dir.exists() {
+        return Err("未检测到 Playwright 运行依赖，请先到设置页点击“一键安装依赖”。".to_string());
+    }
+    Ok(())
 }
 
 fn ensure_node_compatible() -> Result<(), String> {
@@ -97,33 +136,36 @@ pub async fn start_recording(
     app: AppHandle,
     case_id: String,
     url: String,
-    goal: String
+    _goal: String
 ) -> Result<RunnerResult, String> {
     debug_log("[DEBUG] Starting recording command...");
     ensure_node_compatible()?;
+    let runtime_dir = ensure_runtime_workspace()?;
+    ensure_playwright_installed(&runtime_dir)?;
     if let Ok(mut recorded_steps) = RECORDED_STEPS.lock() {
         recorded_steps.clear();
     }
+    if let Ok(mut code_file) = RECORDED_CODE_FILE.lock() {
+        *code_file = None;
+    }
 
-    // Use hardcoded project root for development
-    // In production, this should be configurable or relative to app location
-    let project_root = "/Users/cherish/Documents/up/rice";
-
-    debug_log(&format!("[DEBUG] Project root: {}", project_root));
-
-    let cli_path = format!("{}/packages/runner/src/cli.ts", project_root);
-    debug_log(&format!("[DEBUG] CLI path: {}", cli_path));
+    let code_path = std::env::temp_dir().join(format!("rice_codegen_{}.spec.ts", case_id));
+    let _ = std::fs::remove_file(&code_path);
+    if let Ok(mut code_file) = RECORDED_CODE_FILE.lock() {
+        *code_file = Some(code_path.clone());
+    }
 
     let mut cmd = Command::new("npx");
     cmd.args(&[
-        "tsx",
-        &cli_path,
-        "record",
-        "--caseId", &case_id,
-        "--url", &url,
-        "--goal", &goal,
+        "playwright",
+        "codegen",
+        "--target",
+        "playwright-test",
+        "--output",
+        &code_path.to_string_lossy(),
+        &url,
     ])
-    .current_dir(project_root)
+    .current_dir(&runtime_dir)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
@@ -142,56 +184,33 @@ pub async fn start_recording(
         }
     };
 
+    let _ = app.emit(
+        "recording-status",
+        serde_json::json!({
+            "type": "log",
+            "level": "info",
+            "message": "Playwright codegen 已启动，请在浏览器中操作，停止后将保存原始录制代码。"
+        }),
+    );
+
     // Clone app handle for the async task
     let app_clone = app.clone();
 
-    // Read stdout in background and emit events
+    // Read stdout in background and emit status logs
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 debug_log(&format!("[Runner stdout]: {}", line));
-
-                // Try to parse as JSON and emit event
-                if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if let Some(msg_type) = json_value.get("type").and_then(|v| v.as_str()) {
-                        match msg_type {
-                            "step" => {
-                                // Emit step event to frontend
-                                let step = RecordedStep {
-                                    node_id: json_value.get("node_id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&format!("step_{}", chrono_lite_now()))
-                                        .to_string(),
-                                    action: json_value.get("action")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("unknown")
-                                        .to_string(),
-                                    selector: json_value.get("selector")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string()),
-                                    input: json_value.get("input")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string()),
-                                    timestamp: json_value.get("timestamp")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&chrono_lite_now())
-                                        .to_string(),
-                                };
-
-                                if let Ok(mut recorded_steps) = RECORDED_STEPS.lock() {
-                                    recorded_steps.push(step.clone());
-                                }
-
-                                let _ = app_clone.emit("recording-step", &step);
-                            }
-                            "ready" | "log" => {
-                                // Emit status event
-                                let _ = app_clone.emit("recording-status", &json_value);
-                            }
-                            _ => {}
-                        }
-                    }
+                if !line.trim().is_empty() {
+                    let _ = app_clone.emit(
+                        "recording-status",
+                        serde_json::json!({
+                            "type": "log",
+                            "level": "info",
+                            "message": line
+                        }),
+                    );
                 }
             }
         });
@@ -199,10 +218,21 @@ pub async fn start_recording(
 
     // Also read stderr
     if let Some(stderr) = child.stderr.take() {
+        let app_clone = app.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 debug_log(&format!("[Runner stderr]: {}", line));
+                if !line.trim().is_empty() {
+                    let _ = app_clone.emit(
+                        "recording-status",
+                        serde_json::json!({
+                            "type": "log",
+                            "level": "info",
+                            "message": line
+                        }),
+                    );
+                }
             }
         });
     }
@@ -220,36 +250,99 @@ pub async fn start_replay(
     goal: Option<String>,
 ) -> Result<RunnerResult, String> {
     debug_log("[DEBUG] Starting replay command...");
+    ensure_node_compatible()?;
+    let runtime_dir = ensure_runtime_workspace()?;
+    ensure_playwright_installed(&runtime_dir)?;
 
-    let project_root = "/Users/cherish/Documents/up/rice";
-    let cli_path = format!("{}/packages/runner/src/cli.ts", project_root);
-    debug_log(&format!("[DEBUG] CLI path: {}", cli_path));
+    let script_path = runtime_dir.join(format!("rice_replay_{}.cjs", case_id));
+    let script_content = r#"
+const { chromium } = require('playwright');
 
-    let mut args = vec![
-        "tsx".to_string(),
-        cli_path,
-        "replay".to_string(),
-        "--caseId".to_string(),
-        case_id.clone(),
-        "--steps".to_string(),
-        steps_json.clone(),
-    ];
+function emit(payload) {
+  console.log(JSON.stringify(payload));
+}
 
-    // Add goal if provided
-    if let Some(ref g) = goal {
-        args.push("--goal".to_string());
-        args.push(g.clone());
+async function run() {
+  const steps = JSON.parse(process.env.RICE_STEPS_JSON || "[]");
+  emit({ type: "log", level: "info", message: "正在启动浏览器..." });
+
+  const browser = await chromium.launch({ headless: false });
+  const page = await browser.newPage();
+  let errors = 0;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i] || {};
+    emit({ type: "step_executing", stepIndex: i + 1, action: step.action || "unknown" });
+    try {
+      const selector = step.selector;
+      switch (step.action) {
+        case "navigate":
+          await page.goto(selector || step.input || "", { waitUntil: "domcontentloaded" });
+          break;
+        case "click":
+          if (selector) await page.click(selector, { timeout: 5000 });
+          break;
+        case "type":
+          if (selector) await page.fill(selector, step.input || "");
+          break;
+        case "press_enter":
+          if (selector) {
+            await page.focus(selector);
+            await page.keyboard.press("Enter");
+          }
+          break;
+        default:
+          throw new Error(`unsupported action: ${step.action}`);
+      }
+      emit({ type: "step_success", stepIndex: i + 1, action: step.action || "unknown" });
+    } catch (error) {
+      errors += 1;
+      emit({
+        type: "step_error",
+        stepIndex: i + 1,
+        action: step.action || "unknown",
+        error: error?.message || String(error),
+      });
+      break;
     }
+  }
 
-    // Set up environment variables for AI Judge
-    let mut cmd = Command::new("npx");
-    cmd.args(&args)
+  if (process.env.RICE_GOAL) {
+    emit({
+      type: "log",
+      level: "info",
+      message: `目标: ${process.env.RICE_GOAL}`,
+    });
+  }
+
+  emit({ type: "complete", errors });
+  await browser.close();
+}
+
+run().catch((error) => {
+  emit({
+    type: "log",
+    level: "error",
+    message: `回放异常: ${error?.message || String(error)}`,
+  });
+  emit({ type: "complete", errors: 1 });
+  process.exit(1);
+});
+"#;
+
+    std::fs::write(&script_path, script_content)
+        .map_err(|e| format!("write replay script failed: {}", e))?;
+
+    let mut cmd = Command::new("node");
+    cmd.arg(script_path.to_string_lossy().to_string())
+        .current_dir(&runtime_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Pass environment variables
-    if let Ok(api_key) = std::env::var("MINIMAX_API_KEY") {
-        cmd.env("MINIMAX_API_KEY", api_key);
+    cmd.env("RICE_CASE_ID", case_id.clone());
+    cmd.env("RICE_STEPS_JSON", steps_json.clone());
+    if let Some(g) = goal {
+        cmd.env("RICE_GOAL", g);
     }
 
     let mut child = match cmd.spawn() {
@@ -335,6 +428,31 @@ pub fn get_recorded_steps() -> Result<Vec<RecordedStep>, String> {
         .lock()
         .map(|steps| steps.clone())
         .map_err(|_| "Failed to read recorded steps".to_string())
+}
+
+#[command]
+pub fn get_recorded_playwright_code() -> Result<Option<String>, String> {
+    let path_opt = RECORDED_CODE_FILE
+        .lock()
+        .map_err(|_| "Failed to read recorded code path".to_string())?
+        .clone();
+
+    let Some(path) = path_opt else {
+        return Ok(None);
+    };
+
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read recorded code file: {}", e))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(content))
+    }
 }
 
 #[cfg(test)]
